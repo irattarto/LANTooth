@@ -206,7 +206,7 @@ class ControlActivity : AppCompatActivity() {
      * Populates the mic spinner with "System default" plus whatever input
      * devices AudioManager reports. Note: many phones don't expose distinct
      * capsule-level (top/bottom) mics here — only logically distinct devices
-     * like built-in vs wired-headset vs USB vs Bluetooth SCO mic.
+     * like built-in vs wired-headset vs USB mic.
      */
     private fun populateMicSpinner() {
         val svc = streamService ?: return
@@ -232,7 +232,6 @@ class ControlActivity : AppCompatActivity() {
         AudioDeviceInfo.TYPE_WIRED_HEADSET   -> "Wired headset mic"
         AudioDeviceInfo.TYPE_USB_DEVICE,
         AudioDeviceInfo.TYPE_USB_HEADSET     -> "USB mic (${device.productName})"
-        AudioDeviceInfo.TYPE_BLUETOOTH_SCO   -> "Bluetooth mic (${device.productName})"
         else                                  -> device.productName?.toString() ?: "Input device"
     }
 

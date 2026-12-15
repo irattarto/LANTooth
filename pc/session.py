@@ -227,7 +227,7 @@ def _stream_session(
     stream.set_peer(android_ip, session.android_audio_port)
 
     if capture_backend == "wasapi":
-        capture = WasapiLoopbackCapture(device_index=capture_device, channels=media_channels)
+        capture = WasapiLoopbackCapture(device=capture_device, channels=media_channels, on_change=on_status)
     else:
         capture = AudioCapture(device=capture_device, channels=media_channels)
     probe = LatencyProbe(media_channels, time.monotonic)

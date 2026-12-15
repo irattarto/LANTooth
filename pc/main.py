@@ -26,7 +26,7 @@ import time
 
 import codec
 from appdata import setup_logging
-from audio_engine import NO_PLAYBACK, list_capture_options, list_playback_options, list_devices
+from audio_engine import NO_PLAYBACK, capture_target, list_capture_options, list_playback_options, list_devices
 from config import load_config, remember_ip
 from identity import load_or_create_identity
 from pairing import ConnectClient, PairingRejected
@@ -94,8 +94,8 @@ def _select_android(args, cfg: dict) -> str:
             return recent[choice - 1]
 
 
-def _select_capture(args) -> tuple[str, int | None]:
-    """Return (backend, device_index).
+def _select_capture(args) -> tuple[str, str | int | None]:
+    """Return (backend, device).
 
     backend is "sd" (sounddevice, for mic/Stereo Mix) or
     "wasapi" (PyAudioWPatch WASAPI loopback, for system audio).
@@ -121,9 +121,8 @@ def _select_capture(args) -> tuple[str, int | None]:
         try:
             choice = int(input(f"  Select source [1-{len(options)}]: "))
             if 1 <= choice <= len(options):
-                backend, idx, name, _ = options[choice - 1]
-                print(f"  Using: {name}")
-                return backend, idx
+                print(f"  Using: {options[choice - 1][2]}")
+                return capture_target(options[choice - 1])
         except ValueError:
             pass
 

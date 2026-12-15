@@ -26,12 +26,14 @@ private const val IO_TIMEOUT_NS = 100_000_000L
 private const val ZERO_INPUT_GIVE_UP_SAMPLES = Codec.SAMPLE_RATE * 2 * 2  // 2s stereo
 private const val SOURCE_BLOCKED = -2
 
+// Bluetooth headset mics are left out: they only work over the Bluetooth call channel,
+// which would turn PC audio on the same headset into call quality. Without it they may
+// deliver nothing but silence.
 private val MIC_DEVICE_TYPES = setOf(
     AudioDeviceInfo.TYPE_BUILTIN_MIC,
     AudioDeviceInfo.TYPE_WIRED_HEADSET,
     AudioDeviceInfo.TYPE_USB_DEVICE,
     AudioDeviceInfo.TYPE_USB_HEADSET,
-    AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
 )
 
 // Outputs the system reports that aren't something to listen on.

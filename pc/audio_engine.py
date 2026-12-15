@@ -1,5 +1,6 @@
 import logging
 import queue
+import re
 import threading
 import time
 
@@ -8,6 +9,7 @@ import sounddevice as sd
 import soxr
 
 from codec import SAMPLE_RATE, FRAME_MS, FRAME_SAMPLES
+from default_output import default_output_id
 
 _log = logging.getLogger(__name__)
 
@@ -218,71 +220,149 @@ class AudioCapture:
             return None
 
 
+# PyAudio() and terminate() share one device list per process; it is only read again
+# once every instance is gone. Keep those steps from interleaving between threads.
+_pa_lock = threading.Lock()
+
+_WATCH_INTERVAL_S = 1.0
+
+
+def _without_number(name: str) -> str:
+    """"Speakers (2- USB Audio)" -> "Speakers (USB Audio)": Windows may renumber a replugged device."""
+    return re.sub(r"\((\d+)- ", "(", name)
+
+
+def find_by_name(name: str, names: list[str]) -> int | None:
+    """Position of device `name` in `names`: the exact name, else the only one that
+    differs just by the number Windows adds."""
+    if name in names:
+        return names.index(name)
+    similar = [i for i, n in enumerate(names) if _without_number(n) == _without_number(name)]
+    return similar[0] if len(similar) == 1 else None
+
+
 class WasapiLoopbackCapture:
     """Captures system audio via WASAPI loopback (bypasses WDM-KS entirely).
 
-    device_index is the WASAPI *output* device index to loop back.
-    Pass None to use the system default output device.
+    device is the loopback device's name, or its index, or None for whatever
+    Windows' default output is: then capture moves along when the default changes.
+    Either way a device that disappears is reopened when it is back. Meanwhile read()
+    returns nothing, like when the PC is silent. on_change(text) reports such moves.
     """
 
-    def __init__(self, device_index=None, channels: int = 1):
-        self._device_index = device_index
+    def __init__(self, device: str | int | None = None, channels: int = 1, on_change=lambda text: None):
+        self._device = device
         self._channels = channels
+        self._on_change = on_change
         self._q: queue.Queue[bytes] = queue.Queue(maxsize=_CAPTURE_QUEUE_FRAMES)
         self._pa = None
         self._stream = None
+        self._output_id: str | None = None
+        self._stop = threading.Event()
+        self._watcher: threading.Thread | None = None
 
     def start(self) -> None:
-        self._pa = _pyaudio.PyAudio()
+        self._open()
+        self._watcher = threading.Thread(target=self._watch, daemon=True, name="lantooth-loopback")
+        self._watcher.start()
 
+    def _find_device(self) -> dict:
         # PyAudioWPatch exposes loopback devices as regular input devices via
-        # get_loopback_device_info_generator(). If no index given, find the one
-        # matching the default WASAPI output device.
-        if self._device_index is None:
+        # get_loopback_device_info_generator().
+        if isinstance(self._device, int):
+            return self._pa.get_device_info_by_index(self._device)
+        loopbacks = list(self._pa.get_loopback_device_info_generator())
+        if self._device is None:
             wasapi_info = self._pa.get_host_api_info_by_type(_pyaudio.paWASAPI)
+            if wasapi_info["defaultOutputDevice"] < 0:
+                raise RuntimeError("Windows has no output device")
             default_out = self._pa.get_device_info_by_index(wasapi_info["defaultOutputDevice"])
-            for lb in self._pa.get_loopback_device_info_generator():
+            for lb in loopbacks:
                 if default_out["name"] in lb["name"]:
-                    self._device_index = int(lb["index"])
-                    break
-            if self._device_index is None:
-                raise RuntimeError("No WASAPI loopback device found for default output")
+                    return lb
+            raise RuntimeError("No WASAPI loopback device found for default output")
+        i = find_by_name(self._device, [lb["name"] for lb in loopbacks])
+        if i is None:
+            raise RuntimeError(f"“{_base_name(self._device)}” is not connected")
+        return loopbacks[i]
 
-        dev_info = self._pa.get_device_info_by_index(self._device_index)
-        native_sr = int(dev_info["defaultSampleRate"])
-        native_ch = max(1, int(dev_info["maxInputChannels"]))
-        print(f"  Capture (WASAPI loopback): {dev_info['name']!r}  {native_sr} Hz  {native_ch} ch")
+    def _open(self) -> str:
+        """Open the stream with a fresh device list; returns the device's name."""
+        with _pa_lock:
+            self._output_id = default_output_id()
+            try:
+                self._pa = _pyaudio.PyAudio()
+                dev_info = self._find_device()
+                native_sr = int(dev_info["defaultSampleRate"])
+                native_ch = max(1, int(dev_info["maxInputChannels"]))
+                print(f"  Capture (WASAPI loopback): {dev_info['name']!r}  {native_sr} Hz  {native_ch} ch")
 
-        chunker = _FrameChunker(native_sr, self._channels, self._q)
-        out_ch = self._channels
+                chunker = _FrameChunker(native_sr, self._channels, self._q)
+                out_ch = self._channels
 
-        def _cb(in_data, frame_count, time_info, status):
-            pcm = np.frombuffer(in_data, dtype=np.float32).reshape(-1, native_ch)
-            chunker.push(_downmix(pcm, out_ch))
-            return (None, _pyaudio.paContinue)
+                def _cb(in_data, frame_count, time_info, status):
+                    pcm = np.frombuffer(in_data, dtype=np.float32).reshape(-1, native_ch)
+                    chunker.push(_downmix(pcm, out_ch))
+                    return (None, _pyaudio.paContinue)
 
-        # No as_loopback= needed — loopback devices are regular input devices in
-        # PyAudioWPatch. One Opus frame's worth of audio per callback at the
-        # device's native rate.
-        self._stream = self._pa.open(
-            format=_pyaudio.paFloat32,
-            channels=native_ch,
-            rate=native_sr,
-            frames_per_buffer=native_sr * FRAME_MS // 1000,
-            input=True,
-            input_device_index=self._device_index,
-            stream_callback=_cb,
-        )
-        self._stream.start_stream()
+                # No as_loopback= needed — loopback devices are regular input devices in
+                # PyAudioWPatch. One Opus frame's worth of audio per callback at the
+                # device's native rate.
+                self._stream = self._pa.open(
+                    format=_pyaudio.paFloat32,
+                    channels=native_ch,
+                    rate=native_sr,
+                    frames_per_buffer=native_sr * FRAME_MS // 1000,
+                    input=True,
+                    input_device_index=int(dev_info["index"]),
+                    stream_callback=_cb,
+                )
+                self._stream.start_stream()
+            except Exception:
+                self._close()
+                raise
+            if isinstance(self._device, int):
+                self._device = dev_info["name"]   # the index may mean another device next time
+            return _base_name(dev_info["name"])
+
+    def _close(self) -> None:
+        """Caller holds _pa_lock. A device that was unplugged may refuse any of these."""
+        stream, self._stream = self._stream, None
+        pa, self._pa = self._pa, None
+        for step in (stream and stream.stop_stream, stream and stream.close, pa and pa.terminate):
+            try:
+                if step:
+                    step()
+            except Exception as e:
+                _log.info("closing the loopback capture: %s", e)
+
+    def _watch(self) -> None:
+        waiting = False
+        while not self._stop.wait(_WATCH_INTERVAL_S):
+            try:
+                if self._stream is not None:
+                    moved = self._device is None and default_output_id() != self._output_id
+                    if not moved and self._stream.is_active():
+                        continue
+                    with _pa_lock:
+                        self._close()
+                name = self._open()
+                waiting = False
+                _log.info("capture moved to %s", name)
+                self._on_change(f"Connected — now sending the sound of {name}")
+            except Exception as e:
+                if not waiting:      # say it once, keep trying
+                    waiting = True
+                    _log.warning("loopback capture lost: %s", e)
+                    self._on_change(f"Connected, but no PC sound: {e}. Waiting for it…")
 
     def stop(self) -> None:
-        if self._stream:
-            self._stream.stop_stream()
-            self._stream.close()
-            self._stream = None
-        if self._pa:
-            self._pa.terminate()
-            self._pa = None
+        self._stop.set()
+        if self._watcher is not None:
+            self._watcher.join(timeout=5.0)
+            self._watcher = None
+        with _pa_lock:
+            self._close()
 
     def read(self, timeout: float = 0.05) -> bytes | None:
         try:
@@ -432,6 +512,23 @@ def same_output(loopback_name: str, playback_name: str) -> bool:
     return bool(a and b) and (a == b or (min(len(a), len(b)) >= 31 and (a.startswith(b) or b.startswith(a))))
 
 
+_LOOPBACK_TAG = " [WASAPI loopback]"
+
+
+def capture_target(option: tuple[str, int | None, str, bool]) -> tuple[str, str | int | None]:
+    """(backend, device) to capture an entry of list_capture_options(). Loopback sources go
+    by name: their index changes whenever a device is added or removed."""
+    backend, idx, label, _ = option
+    return (backend, label.removesuffix(_LOOPBACK_TAG)) if backend == "wasapi" and idx is not None else (backend, idx)
+
+
+def refresh_devices() -> None:
+    """Make PortAudio look for devices again. Closes every sounddevice stream, so only
+    while nothing is playing."""
+    sd._terminate()
+    sd._initialize()
+
+
 _SYSAUDIO_HINTS = ("stereo mix", "what u hear", "wave out mix", "loopback")
 
 
@@ -451,10 +548,13 @@ def list_capture_options() -> list[tuple[str, int | None, str, bool]]:
 
     if WASAPI_AVAILABLE:
         try:
-            pa = _pyaudio.PyAudio()
-            for lb in pa.get_loopback_device_info_generator():
-                options.append(("wasapi", int(lb["index"]), f"{lb['name']} [WASAPI loopback]", True))
-            pa.terminate()
+            with _pa_lock:
+                pa = _pyaudio.PyAudio()
+                try:
+                    for lb in pa.get_loopback_device_info_generator():
+                        options.append(("wasapi", int(lb["index"]), f"{lb['name']}{_LOOPBACK_TAG}", True))
+                finally:
+                    pa.terminate()
         except Exception as e:
             print(f"  Warning: WASAPI loopback enumeration failed: {e}")
 

@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.5.1] — unreleased
+
+- PC: with *System default output*, the sound follows when you switch Windows to
+  another output device, for example a headset. No reconnect needed.
+- PC: a capture device that is unplugged no longer leaves the phone silent for the
+  rest of the session; its sound returns when it is plugged in again.
+- PC: a chosen capture source is found by its name, so plugging in another device
+  can't make LANTooth capture the wrong one. A new **Refresh** button updates the
+  device lists.
+- Phone: Bluetooth headset mics are no longer offered, because they could record
+  nothing but silence. A saved one falls back to *System default*.
+
 ## [0.5.0] — 2026-12-15
 
 Fewer dropouts, a safer mic, and many fixes. The protocol is still v6, so either

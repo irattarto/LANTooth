@@ -28,8 +28,8 @@ from PIL import Image, ImageDraw, ImageTk
 from appdata import resource_path, setup_logging
 import codec
 from audio_engine import (
-    NO_PLAYBACK, WASAPI_AVAILABLE, default_output_name, hostapi_name, hostapi_rank, is_wdm_ks, list_capture_options, list_playback_options,
-    same_output,
+    NO_PLAYBACK, WASAPI_AVAILABLE, capture_target, default_output_name, hostapi_name, hostapi_rank, is_wdm_ks,
+    list_capture_options, list_playback_options, refresh_devices, same_output,
 )
 from config import forget_ip, load_config, remember_ip, save_config
 from identity import load_or_create_identity
@@ -280,8 +280,11 @@ class LanToothGUI:
         ttk.Button(ip_row, text="Unpair phones", width=14, command=self._unpair_phones).pack(side="left", padx=(6, 0))
 
         ttk.Label(frm, text="PC → Phone  (your audio to send):").grid(row=1, column=0, sticky="w", **pad)
-        self.capture_combo = ttk.Combobox(frm, state="readonly", width=46)
-        self.capture_combo.grid(row=1, column=1, sticky="we", **pad)
+        capture_row = ttk.Frame(frm)
+        capture_row.grid(row=1, column=1, sticky="we", **pad)
+        self.capture_combo = ttk.Combobox(capture_row, state="readonly", width=40)
+        self.capture_combo.pack(side="left", fill="x", expand=True)
+        ttk.Button(capture_row, text="Refresh", width=10, command=self._refresh_devices).pack(side="left", padx=(6, 0))
         self.capture_combo.bind("<<ComboboxSelected>>", lambda _e: self._update_playback_hint())
 
         self.stereo_var = tk.BooleanVar(value=bool(self.cfg.get("stereo", True)))
@@ -369,7 +372,7 @@ class LanToothGUI:
             for backend, idx, label, _ in self.capture_options
         ]
         self.capture_combo["values"] = labels
-        saved = self.cfg.get("capture_device_name", "")
+        saved = self.capture_combo.get() or self.cfg.get("capture_device_name", "")
         if saved and saved in labels:
             self.capture_combo.current(labels.index(saved))
         elif labels:
@@ -388,12 +391,25 @@ class LanToothGUI:
             for idx, name, _ in self.playback_options
         ]
         self.playback_combo["values"] = play_labels
-        saved_play = self.cfg.get("playback_device_name", "")
+        saved_play = self.playback_combo.get() or self.cfg.get("playback_device_name", "")
         if saved_play and saved_play in play_labels:
             self.playback_combo.current(play_labels.index(saved_play))
         else:
             self.playback_combo.current(self._default_playback_index())
         self._update_playback_hint()
+
+    def _refresh_devices(self) -> None:
+        """Pick up audio devices that were plugged in or removed since the app opened."""
+        if self.worker.is_running():
+            self.status_var.set("Disconnect first, then refresh the device lists")
+            return
+        try:
+            refresh_devices()
+            self._populate_devices()
+            self.status_var.set("Device lists refreshed")
+        except Exception as e:
+            _log.exception("device refresh failed")
+            self.status_var.set(f"Could not refresh the device lists: {e}")
 
     def _cable_indices(self) -> list[int]:
         return [i for i, (_, _, is_cable) in enumerate(self.playback_options) if is_cable]
@@ -475,8 +491,7 @@ class LanToothGUI:
         i = self.capture_combo.current()
         if i < 0 or not self.capture_options:
             return "wasapi", None
-        backend, idx, _, _ = self.capture_options[i]
-        return backend, idx
+        return capture_target(self.capture_options[i])
 
     def _selected_playback(self):
         i = self.playback_combo.current()

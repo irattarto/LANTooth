@@ -28,11 +28,12 @@ import numpy as np
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
+import audio_engine
 import codec
 import config
 import qos
 import session
-from audio_engine import NO_PLAYBACK, _FrameChunker, _downmix, same_output
+from audio_engine import NO_PLAYBACK, WasapiLoopbackCapture, _FrameChunker, _downmix, find_by_name, same_output
 from crypto import (AntiReplayWindow, derive_session_keys, confirm_mac, ready_mac, unknown_mac, cancel_mac, reject_mac,
                     commitment, pairing_code)
 import media_state
@@ -519,6 +520,93 @@ def test_echo_check() -> None:
     check(not same_output(full + " [Loopback]", "CABLE Input (VB-Audio Virtual Cable)"), "a virtual cable is not")
 
 
+def test_loopback_moves() -> None:
+    """WasapiLoopbackCapture against a fake PortAudio whose devices come and go."""
+    print("capture source")
+    speakers, headset, usb = "Speakers (Realtek)", "Headset (2- USB Audio)", "Headset (3- USB Audio)"
+    world = {"outputs": [speakers], "default": speakers}
+    opened: list["FakeStream"] = []
+
+    class FakeStream:
+        def __init__(self, name): self.name, self.closed = name, False
+        def start_stream(self): pass
+        def stop_stream(self): pass
+        def close(self): self.closed = True
+        def is_active(self): return not self.closed and self.name in world["outputs"]
+
+    class FakePyAudio:
+        alive = 0
+
+        def __init__(self):
+            FakePyAudio.alive += 1
+            self.names = list(world["outputs"])
+
+        def terminate(self): FakePyAudio.alive -= 1
+        def _info(self, i, tag=""):
+            return {"index": i, "name": self.names[i] + tag, "defaultSampleRate": 48000.0, "maxInputChannels": 2}
+
+        def get_loopback_device_info_generator(self):
+            return (self._info(i, " [Loopback]") for i in range(len(self.names)))
+
+        def get_host_api_info_by_type(self, _t):
+            return {"defaultOutputDevice": self.names.index(world["default"]) if world["default"] in self.names else -1}
+
+        def get_device_info_by_index(self, i): return self._info(i)
+
+        def open(self, input_device_index, **_kw):
+            opened.append(FakeStream(self.names[input_device_index]))
+            return opened[-1]
+
+    real = audio_engine._pyaudio, audio_engine.default_output_id, audio_engine._WATCH_INTERVAL_S
+    audio_engine._pyaudio = type("M", (), {"PyAudio": FakePyAudio, "paWASAPI": 13, "paFloat32": 1, "paContinue": 0})
+    audio_engine.default_output_id = lambda: world["default"]
+    audio_engine._WATCH_INTERVAL_S = 0.01
+
+    def wait(cond) -> bool:
+        end = time.monotonic() + 3
+        while not cond() and time.monotonic() < end:
+            time.sleep(0.005)
+        return cond()
+
+    try:
+        said: list[str] = []
+        cap = WasapiLoopbackCapture(None, 2, said.append)
+        cap.start()
+        time.sleep(0.05)
+        check(len(opened) == 1 and not said, "an unchanged default is left alone")
+        world.update(outputs=[headset, speakers], default=headset)
+        check(wait(lambda: opened[-1].name == headset and said) and opened[0].closed, "a new Windows default is followed")
+        world.update(outputs=[speakers], default=speakers)
+        check(wait(lambda: opened[-1].name == speakers), "unplugging it goes back to the speakers")
+        world.update(outputs=[], default=None)
+        check(wait(lambda: "no PC sound" in said[-1]), "no output at all is reported")
+        n = len(said)
+        time.sleep(0.05)
+        check(len(said) == n, "...once")
+        world.update(outputs=[speakers], default=speakers)
+        check(wait(lambda: "now sending" in said[-1]), "...and recovers")
+        cap.stop()
+        check(opened[-1].closed and FakePyAudio.alive == 0, "stopping releases everything")
+
+        world.update(outputs=[speakers, headset])
+        cap = WasapiLoopbackCapture(headset + " [Loopback]", 2, said.append)
+        cap.start()
+        world.update(outputs=[speakers])
+        check(wait(lambda: "not connected" in said[-1]), "a chosen device that is unplugged is waited for")
+        check(opened[-1].name == headset, "...not replaced by another one")
+        world.update(outputs=[usb, speakers])
+        check(wait(lambda: opened[-1].name == usb), "...and found again under a new number and position")
+        cap.stop()
+        check(find_by_name("A (2- X)", ["A (3- X)", "A (4- X)"]) is None, "two equally similar devices: no guess")
+        try:
+            WasapiLoopbackCapture("Gone [Loopback]", 2).start()
+            check(False, "starting on a missing device fails")
+        except RuntimeError as e:
+            check("Gone” is not connected" in str(e) and FakePyAudio.alive == 0, "starting on a missing device fails clearly")
+    finally:
+        audio_engine._pyaudio, audio_engine.default_output_id, audio_engine._WATCH_INTERVAL_S = real
+
+
 def test_media_pauser() -> None:
     print("media pause/resume")
     if not media_state.AVAILABLE:
@@ -845,6 +933,7 @@ if __name__ == "__main__":
     test_session()
     test_settings()
     test_echo_check()
+    test_loopback_moves()
     test_media_pauser()
     test_qos_script()
     test_handshake()

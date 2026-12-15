@@ -80,7 +80,7 @@ PC package versions are pinned with hashes in `pc/requirements-lock.txt` (app) a
 `pip-compile --generate-hashes --allow-unsafe` on Windows with Python 3.13.
 
 [CI](.github/workflows/ci.yml) runs the PC self-test and the Android tests on
-every push to `main`. Undecided ideas are in [TODO.md](TODO.md).
+every push to `main`. Postponed work is in [TODO.md](TODO.md).
 
 ## Releasing
 
