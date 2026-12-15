@@ -251,6 +251,7 @@ class StreamService : Service() {
         // audio while they're still running races them against this cleanup (they'll
         // hit a closed socket or an already-stopped AudioRecord and throw).
         scope.coroutineContext[Job]?.cancel()
+        pendingRequest?.let { clearPendingRequest(it.idHex) }   // nobody is left to answer its notification
         pairingSocket?.close()
         audioSocket?.close()
         sendThread.close()
@@ -646,10 +647,15 @@ class StreamService : Service() {
 
     fun pairedPcCount(): Int = pairingManager.pairedDevices().size
 
+    // Both synchronized: a press at the very moment the session ends must not turn the mic
+    // on after it was muted, or it would be live when the next session starts.
+
     /** Push-to-talk: [active] while the button is held. Releasing doesn't mute a locked mic. */
+    @Synchronized
     fun setTalking(active: Boolean) = setMicActive((active && isConnected) || isMicLocked)
 
     /** Keeps the mic on until unlocked or the session ends. Does nothing without a session. */
+    @Synchronized
     fun setMicLocked(locked: Boolean) {
         isMicLocked = locked && isConnected
         setMicActive(isMicLocked)

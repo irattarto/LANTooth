@@ -286,9 +286,11 @@ class WasapiLoopbackCapture:
             raise RuntimeError(f"“{_base_name(self._device)}” is not connected")
         return loopbacks[i]
 
-    def _open(self) -> str:
-        """Open the stream with a fresh device list; returns the device's name."""
+    def _open(self) -> str | None:
+        """Open the stream with a fresh device list; returns the device's name (None: stopped meanwhile)."""
         with _pa_lock:
+            if self._stop.is_set():   # stop() gave up waiting for the watcher: nobody would close this
+                return None
             self._output_id = default_output_id()
             try:
                 self._pa = _pyaudio.PyAudio()
@@ -347,6 +349,8 @@ class WasapiLoopbackCapture:
                     with _pa_lock:
                         self._close()
                 name = self._open()
+                if name is None:
+                    return
                 waiting = False
                 _log.info("capture moved to %s", name)
                 self._on_change(f"Connected — now sending the sound of {name}")

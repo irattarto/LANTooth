@@ -387,15 +387,15 @@ def _stream_session(
                 last_stats = now
                 on_stats(stats())
     finally:
-        # Each step on its own: a device that was unplugged may fail to stop, which must
-        # not keep the socket open or the phone waiting for its BYE.
-        _quietly(capture.stop)
-        _quietly(playback.stop)
         if reason == END_STOPPED:
-            # UDP: send a few copies so a single lost packet doesn't leave the
-            # phone waiting out its liveness timeout.
+            # First, as a device that was unplugged may take seconds to stop. UDP: send a
+            # few copies so a single lost packet doesn't leave the phone waiting out its
+            # liveness timeout.
             for _ in range(3):
                 stream.send_control(pack_control(CMD_BYE))
+        # Each step on its own: a device may fail to stop, which must not keep the socket open.
+        _quietly(capture.stop)
+        _quietly(playback.stop)
         _quietly(stream.stop)
         encoder.close()
         s = stats()

@@ -1,10 +1,17 @@
 # Changelog
 
-## [0.5.2] — unreleased
+## [0.5.2] — 2026-12-15 (test release)
 
 - Fixed (phone): after disconnecting on the PC, the control screen stayed open with
   every button greyed out, so the app seemed to hang. It now returns to the main
   screen. After a lost connection it stays open to reconnect, with a **Close** button.
+- Fixed (phone): stopping the service while a PC was waiting to be accepted left its
+  "Connect to …?" notification behind.
+- Phone: pressing Talk at the very moment a session ends can no longer leave the mic on
+  for the next one.
+- Fixed (PC): when a sound device got stuck, for example after unplugging it, Disconnect
+  could take seconds to reach the phone, and LANTooth could go on recording the PC's
+  sound until it was closed.
 
 ## [0.5.1] — 2026-12-15
 

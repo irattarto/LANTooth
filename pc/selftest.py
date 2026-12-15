@@ -437,7 +437,10 @@ def test_session() -> None:
     class FakeCapture:
         def __init__(self, **_kw): self._due = time.monotonic()
         def start(self): pass
-        def stop(self): raise OSError("device unplugged")     # must not stop the clean-up
+        def stop(self):     # slow and failing: must not hold up the BYE or stop the clean-up
+            time.sleep(0.5)
+            said_bye.append(CMD_BYE in control)
+            raise OSError("device unplugged")
 
         def read(self, timeout=0.05):
             self._due += FRAME_S
@@ -446,6 +449,7 @@ def test_session() -> None:
 
     audio: list[int] = []
     control: list[int] = []
+    said_bye: list[bool] = []
     pc_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     ph_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     pc_sock.bind(("127.0.0.1", 0))
@@ -491,6 +495,7 @@ def test_session() -> None:
     time.sleep(0.1)
     check(reasons == [session.END_STOPPED] and CMD_BYE in control and pc_sock.fileno() == -1,
           "a capture device that fails to stop still gets the BYE out and the socket closed")
+    check(said_bye == [True], "...and the BYE doesn't wait for it")
     phone.stop()
 
 
@@ -597,6 +602,8 @@ def test_loopback_moves() -> None:
         world.update(outputs=[usb, speakers])
         check(wait(lambda: opened[-1].name == usb), "...and found again under a new number and position")
         cap.stop()
+        n = len(opened)
+        check(cap._open() is None and len(opened) == n, "a reopen that comes after stop() opens nothing")
         check(find_by_name("A (2- X)", ["A (3- X)", "A (4- X)"]) is None, "two equally similar devices: no guess")
         try:
             WasapiLoopbackCapture("Gone [Loopback]", 2).start()
