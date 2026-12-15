@@ -6,38 +6,48 @@ Offline self-tests for the PC side — no phone or audio device needed.
 Covers the replay window, audio payload framing, the libopus round-trip, the
 jitter buffer under simulated Wi-Fi jitter/loss/bursts/stalls/talk-spurt
 gaps/clock drift, link reports and the send adaptation they drive, the mic AGC,
-the latency probe's click detection, the streaming resampler's quality, and the
+the latency probe's click detection, a whole session over real sockets, the streaming resampler's quality, and the
 v6 connect handshake (against an in-process fake phone: pairing code, pinning,
 impersonation attempts, authenticated cancel/reject).
 """
 
+import json
 import math
+import os
 import queue
 import random
 import hmac
 import socket
 import struct
+import subprocess
+import tempfile
 import threading
+import time
 
 import numpy as np
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 import codec
-from audio_engine import _FrameChunker, _downmix
+import config
+import qos
+import session
+from audio_engine import NO_PLAYBACK, _FrameChunker, _downmix, same_output
 from crypto import (AntiReplayWindow, derive_session_keys, confirm_mac, ready_mac, unknown_mac, cancel_mac, reject_mac,
                     commitment, pairing_code)
+import media_state
 import pairing
 from jitter_buffer import JitterBuffer, FRAME_S, MIN_DEPTH, DEFAULT_DEPTH
 from link_quality import LinkMeter, SendAdapter, STEREO_BITRATES, UP_AFTER_S
-from latency_probe import LatencyProbe, CLICKS, INTERVAL_S, LISTEN_S
+from latency_probe import LatencyProbe, CLICKS, INTERVAL_S, LISTEN_S, TIMEOUT_S
 from mic_agc import MicAgc, LIMIT, TARGET_RMS
-from pairing import ConnectClient
+from pairing import ConnectClient, PairingRejected, SessionResult
 from protocol import (CONNECT_REQ, CONNECT_PENDING, CONNECT_REVEAL, CONNECT_ACCEPT, CONNECT_CONFIRM,
                       CONNECT_READY, CONNECT_UNKNOWN, CONNECT_CANCEL, CONNECT_REJECT, pack_audio, unpack_audio,
-                      MAX_AUDIO_PAYLOAD, pack_control, unpack_control, CMD_PLAY_PAUSE, CMD_NEXT_TRACK, CMD_REPORT,
-                      PROTOCOL_VERSION, REJECT_REASON_USER, REJECT_REASON_VERSION_MISMATCH, LinkReport,
+                      MAX_AUDIO_PAYLOAD, pack_control, unpack_control, CMD_PLAY_PAUSE, CMD_NEXT_TRACK, CMD_REPORT, CMD_MEDIA,
+                      CMD_BYE, PROTOCOL_VERSION, REJECT_REASON_USER, REJECT_REASON_VERSION_MISMATCH, LinkReport,
                       pack_report, unpack_report)
+from stream import UDPStream
 
 _failures = 0
 
@@ -226,6 +236,16 @@ def test_jitter_buffer(frames) -> None:
           f"0.3% clock drift: {jb.trimmed} frames trimmed, buffer stays near target, no underruns until the stream ends")
     check(jump < 4000, f"trims are crossfaded (largest sample step {jump}, tone alone ~2100)")
 
+    # The opposite: a sender 0.1% slow used to empty the buffer and drop out every ~10s.
+    out = []
+    jb = _simulate(frames * 6, drift=-0.001, out=out)
+    pcm = np.frombuffer(b"".join(out), dtype=np.int16).astype(np.int32)
+    playing = pcm[np.nonzero(pcm)[0][0]:]
+    jump = int(np.abs(np.diff(playing)).max())
+    check(jb.stretched >= 3 and jb.underruns <= 1 and jb.stalls == 0,
+          f"-0.1% clock drift: {jb.stretched} frames inserted, no underruns until the stream ends")
+    check(jump < 4000, f"insertions are blended (largest sample step {jump}, tone alone ~2100)")
+
     # Fades at the edges of silence: first frame ramps in, PLC fades out.
     t = [0.0]
     jb = JitterBuffer(codec.Decoder(1), clock=lambda: t[0])
@@ -324,6 +344,18 @@ def test_latency_probe() -> None:
     check(ok, f"click found in noise: {probe.last_ms and round(probe.last_ms)} ms (expected ~{expected})")
 
 
+    # A test whose clicks never get sent must end, not collect mic audio forever.
+    t[0] = 0.0
+    probe.start()
+    result = None
+    while result is None and t[0] < 60:
+        t[0] += FRAME_S
+        probe.incoming(bytes(codec.frame_bytes(1)))
+        result = probe.poll()
+    check(result is not None and not probe.active and t[0] <= TIMEOUT_S + 0.1 and not probe._received,
+          f"latency test without PC audio gives up after {t[0]:.0f}s")
+
+
 def test_resampler() -> None:
     print("resampler")
     for sr in (44100, 96000):
@@ -346,6 +378,191 @@ def test_resampler() -> None:
     surround = np.zeros((10, 6), np.float32)
     surround[:, 2] = 1.0  # centre only
     check(np.allclose(_downmix(surround, 2), 0.7071, atol=1e-3), "5.1 centre folded into L/R at -3dB")
+
+
+def test_oversized_datagrams() -> None:
+    print("oversized datagrams")
+    got: list[bytes] = []
+    a = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    b = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    a.bind(("127.0.0.1", 0))
+    b.bind(("127.0.0.1", 0))
+    rx = UDPStream(b"a" * 32, b"b" * 32, 1, 2, lambda p: None, got.append, a)
+    tx = UDPStream(b"b" * 32, b"a" * 32, 2, 1, lambda p: None, lambda p: None, b)
+    rx.set_peer(*b.getsockname())
+    tx.set_peer(*a.getsockname())
+    rx.start()
+    b.sendto(bytes(5000), a.getsockname())
+    tx.send_control(pack_control(CMD_PLAY_PAUSE))
+    deadline = time.monotonic() + 2
+    while not got and time.monotonic() < deadline:
+        time.sleep(0.01)
+    check(bool(got), "an oversized packet does not stop the session's receiver")
+    rx.stop()
+    b.close()
+
+    # The same during the handshake: the phone (or anyone) sends junk first.
+    phone = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    phone.bind(("127.0.0.1", 0))
+
+    def junk():
+        _, addr = phone.recvfrom(512)
+        phone.sendto(bytes(1200), addr)
+
+    t = threading.Thread(target=junk)
+    t.start()
+    err = None
+    try:
+        ConnectClient(_MemTrust()).connect("127.0.0.1", phone.getsockname()[1], X25519PrivateKey.generate(),
+                                           1, 1, "test", timeout=1)
+    except Exception as e:
+        err = e
+    t.join()
+    phone.close()
+    check(isinstance(err, RuntimeError) and "Timed out" in str(err), "...nor abort a connection attempt")
+
+
+def test_session() -> None:
+    """stream_session() against a fake phone on localhost, with audio devices stubbed out."""
+    print("session")
+
+    class FakeCapture:
+        def __init__(self, **_kw): self._due = time.monotonic()
+        def start(self): pass
+        def stop(self): raise OSError("device unplugged")     # must not stop the clean-up
+
+        def read(self, timeout=0.05):
+            self._due += FRAME_S
+            time.sleep(max(0.0, self._due - time.monotonic()))
+            return bytes(codec.frame_bytes(2))
+
+    audio: list[int] = []
+    control: list[int] = []
+    pc_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    ph_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    pc_sock.bind(("127.0.0.1", 0))
+    ph_sock.bind(("127.0.0.1", 0))
+
+    class Phone(UDPStream):   # UDPStream receives phone -> PC audio; the fake phone needs the other direction
+        pass
+
+    import stream as stream_mod
+    phone = Phone(b"p" * 32, b"c" * 32, 2, 1, lambda p: None, lambda p: control.append(unpack_control(p)[0]), ph_sock)
+    phone.set_peer(*pc_sock.getsockname())
+    real_decrypt = phone._recv_cipher.decrypt
+
+    def decrypt(sid, counter, ptype, payload):
+        plain = real_decrypt(sid, counter, ptype, payload)
+        if plain is not None and ptype == stream_mod.TYPE_AUDIO_PC_TO_ANDROID:
+            audio.append(unpack_audio(plain)[0])
+        return plain
+    phone._recv_cipher.decrypt = decrypt
+    phone.start()
+
+    real_capture, session.WasapiLoopbackCapture = session.WasapiLoopbackCapture, FakeCapture
+    stop = threading.Event()
+    reasons: list[str] = []
+    result = SessionResult(b"c" * 32, b"p" * 32, ph_sock.getsockname()[1], 2)
+    t = threading.Thread(target=lambda: reasons.append(session.stream_session(
+        "127.0.0.1", result, 1, "wasapi", None, NO_PLAYBACK, pc_sock, stop.is_set, lambda s: None, lambda s: None)))
+    t.start()
+    time.sleep(0.5)
+    n_on = len(audio)
+    phone.send_control(pack_control(CMD_MEDIA, 0))
+    time.sleep(0.2)
+    n_off = len(audio)
+    time.sleep(0.5)
+    check(n_on > 20 and len(audio) == n_off, f"Mic-only mode stops the PC audio ({n_on} frames before, 0 after)")
+    phone.send_control(pack_control(CMD_MEDIA, 1))
+    time.sleep(0.3)
+    gap = max((y - x for x, y in zip(audio, audio[1:])), default=0)
+    check(len(audio) > n_off + 10 and 50 <= gap <= 120, f"...and back on resumes it as a pause (seq jump {gap})")
+    stop.set()
+    t.join(5)
+    session.WasapiLoopbackCapture = real_capture
+    time.sleep(0.1)
+    check(reasons == [session.END_STOPPED] and CMD_BYE in control and pc_sock.fileno() == -1,
+          "a capture device that fails to stop still gets the BYE out and the socket closed")
+    phone.stop()
+
+
+def test_settings() -> None:
+    print("settings file")
+    real = config.CONFIG_PATH
+    with tempfile.TemporaryDirectory() as d:
+        config.CONFIG_PATH = os.path.join(d, "c.json")
+        for what, blob in (("invalid text", b"\xff\xfe\x00"), ("wrong structure", b"[]"), ("broken JSON", b"{")):
+            with open(config.CONFIG_PATH, "wb") as f:
+                f.write(blob)
+            check(config.load_config()["recent_ips"] == [] and os.path.isfile(config.CONFIG_PATH + ".damaged"),
+                  f"{what}: defaults used, damaged file kept")
+        with open(config.CONFIG_PATH, "w") as f:
+            json.dump({"stereo": "x", "dscp": 46, "recent_ips": ["1.2.3.4", 5], "android_ip": None}, f)
+        c = config.load_config()
+        check(c["stereo"] is True and c["dscp"] == 46 and c["recent_ips"] == ["1.2.3.4"] and c["android_ip"] == "",
+              "values of the wrong type fall back one by one")
+    config.CONFIG_PATH = real
+
+
+def test_echo_check() -> None:
+    print("echo check")
+    full = "Speakers (Realtek High Definition Audio)"
+    check(same_output(full + " [Loopback] [WASAPI loopback]", full), "same device is recognised")
+    check(same_output(full + " [Loopback]", full[:31]), "...also under its shortened MME name")
+    check(not same_output(full + " [Loopback]", "CABLE Input (VB-Audio Virtual Cable)"), "a virtual cable is not")
+
+
+def test_media_pauser() -> None:
+    print("media pause/resume")
+    if not media_state.AVAILABLE:
+        check(False, "winrt-Windows.Media.Control is not installed")
+        return
+    status = media_state._Status
+
+    class Player:
+        def __init__(self, name, state): self.source_app_user_model_id, self.state = name, state
+        def get_playback_info(self): return type("I", (), {"playback_status": self.state})
+        def _set(self, state):
+            self.state = state
+            return type("Op", (), {"get": staticmethod(lambda: True)})
+        def try_pause_async(self): return self._set(status.PAUSED)
+        def try_play_async(self): return self._set(status.PLAYING)
+
+    music, video = Player("music", status.PLAYING), Player("video", status.PAUSED)
+    p = media_state.MediaPauser(sessions=lambda: [music, video], available=True)
+    p.pause()
+    check(music.state == status.PAUSED, "the playing app is paused")
+    p.resume()
+    check(music.state == status.PLAYING and video.state == status.PAUSED, "only that app is resumed")
+    p.pause()
+    music.state = status.PLAYING     # the user pressed play meanwhile
+    p.resume()
+    check(music.state == status.PLAYING, "music the user already resumed keeps playing")
+
+
+def test_qos_script() -> None:
+    """The registry half of the Wi-Fi priority setup, on a throwaway key under HKCU."""
+    print("qos registry script")
+    root = rf"HKCU:\Software\LANTooth-selftest-{os.getpid()}"
+    key, saved = root + r"\QoS", root + r"\Saved"
+
+    def run(script: str) -> str:
+        r = subprocess.run([qos._POWERSHELL, "-NoProfile", "-Command", "$ErrorActionPreference='Stop'\n" + script],
+                           capture_output=True, text=True)
+        return r.stdout.strip() if r.returncode == 0 else "ERROR " + r.stderr
+
+    show = f"$k = Get-Item '{key}'; \"$($k.GetValue('Other'))|$($k.GetValue('Do not use NLA'))\""
+    try:
+        got = run(f"New-Item -Path '{key}' -Force | Out-Null; Set-ItemProperty '{key}' Other keep\n"
+                  + qos._set_nla_script(key, saved) + show)
+        check(got == "keep|1", f"enabling keeps other settings in the key ({got})")
+        got = run(qos._set_nla_script(key, saved) + qos._restore_nla_script(key, saved) + show)
+        check(got == "keep|", f"removing restores the key as it was, even after enabling twice ({got})")
+        got = run(f"Set-ItemProperty '{key}' 'Do not use NLA' 0\n"
+                  + qos._set_nla_script(key, saved) + qos._restore_nla_script(key, saved) + show)
+        check(got == "keep|0", f"...including an earlier value ({got})")
+    finally:
+        run(f"Remove-Item -Path '{root}' -Recurse -Force")
 
 
 def _raw(pub) -> bytes:
@@ -519,13 +736,13 @@ def test_handshake() -> None:
           "phone that re-pairs shows a code and the PC asks about it, even though it was pinned")
 
     res, ph, err = _handshake(pc, X25519PrivateKey.generate(), trust, lambda c: False, pending=True)
-    check(res is None and err is not None and ph.get("cancelled"), "different phone at the same IP is refused when the code is declined")
+    check(res is None and isinstance(err, PairingRejected) and ph.get("cancelled"), "different phone at the same IP is refused when the code is declined")
 
     res, ph, err = _handshake(pc, phone_id, _MemTrust(), lambda c: False, pending=True)
     check(res is None and ph.get("cancelled"), "declining the code cancels the pairing (authenticated)")
 
     res, ph, err = _handshake(pc, X25519PrivateKey.generate(), _MemTrust(), yes, pending=True, reject="user")
-    check(res is None and err is not None and "rejected" in str(err), "phone's authenticated reject ends the attempt")
+    check(res is None and isinstance(err, PairingRejected), "phone's authenticated reject ends the attempt")
 
     res, ph, err = _handshake(pc, X25519PrivateKey.generate(), _MemTrust(), yes, pending=True, reject="spoof")
     check(err is None and res is not None and ph.get("spoofed"),
@@ -617,6 +834,12 @@ if __name__ == "__main__":
     test_agc()
     test_latency_probe()
     test_resampler()
+    test_oversized_datagrams()
+    test_session()
+    test_settings()
+    test_echo_check()
+    test_media_pauser()
+    test_qos_script()
     test_handshake()
     print("ALL OK" if not _failures else f"{_failures} FAILURE(S)")
     raise SystemExit(1 if _failures else 0)

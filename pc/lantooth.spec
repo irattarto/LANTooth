@@ -2,7 +2,9 @@
 #   LANTooth.exe      GUI (windowed, tray icon)
 #   lantooth-cli.exe  console client (main.py)
 # Run via build_exe.ps1, or:  python -m PyInstaller --noconfirm --clean lantooth.spec
+import importlib.metadata
 import os
+import sys
 
 from PIL import Image
 from PyInstaller.utils.win32.versioninfo import (
@@ -56,15 +58,42 @@ def _version(description: str, internal: str) -> VSVersionInfo:
     )
 
 
+# ── licences: one entry per bundled package, taken from the installed packages ─
+LICENSES = os.path.join(HERE, os.pardir, "licenses")
+
+
+def _license_files() -> list[tuple[str, str]]:
+    files = [(os.path.join(LICENSES, n), "licenses") for n in sorted(os.listdir(LICENSES))]
+    files.append((os.path.join(sys.base_prefix, "LICENSE.txt"), "licenses/python"))
+    with open(os.path.join(HERE, "requirements-lock.txt"), encoding="utf-8") as f:
+        names = [line.split("==")[0].strip() for line in f if "==" in line and not line.lstrip().startswith("#")]
+    # The build tools themselves are not shipped, except PyInstaller's bootloader.
+    for name in names + ["pyinstaller"]:
+        dist = importlib.metadata.distribution(name)
+        found = [p for p in dist.files or [] if ".dist-info" in str(p)
+                 and any(w in p.name.upper() for w in ("LICEN", "COPYING", "NOTICE"))]
+        if not found:
+            raise SystemExit(f"No licence file found for {name}.")
+        for p in found:
+            inner = str(p.parent).replace(os.sep, "/").split(".dist-info", 1)[1].strip("/")
+            inner = inner.removeprefix("licenses").strip("/")
+            files.append((str(dist.locate_file(p)), "/".join(filter(None, ("licenses", name, inner)))))
+    return files
+
+
+# Loaded at run time by the winrt packages / media_state.py, invisible to PyInstaller.
+WINRT = ["winrt.windows.media.control", "winrt.windows.foundation",
+         "winrt.windows.foundation.collections", "winrt.windows.storage.streams"]
+
 common = dict(
     pathex=[HERE],
     binaries=[(os.path.join(HERE, opus_dll), ".")],
-    datas=[(icon_png, "."), (VERSION_FILE, ".")],
+    datas=[(icon_png, "."), (VERSION_FILE, ".")] + _license_files(),
     excludes=["pywin32", "win32crypt", "pythoncom", "pywintypes", "unittest", "pydoc", "test"],
 )
 
-gui = Analysis([os.path.join(HERE, "gui.py")], hiddenimports=["pystray._win32"], **common)
-cli = Analysis([os.path.join(HERE, "main.py")], **common)
+gui = Analysis([os.path.join(HERE, "gui.py")], hiddenimports=["pystray._win32", *WINRT], **common)
+cli = Analysis([os.path.join(HERE, "main.py")], hiddenimports=WINRT, **common)
 
 gui_exe = EXE(
     PYZ(gui.pure), gui.scripts, [],
@@ -76,6 +105,11 @@ cli_exe = EXE(
     exclude_binaries=True, name="lantooth-cli", console=True,
     icon=icon_path, version=_version("LANTooth command-line client", "lantooth-cli"),
 )
+
+# sounddevice brings PortAudio for every platform; only the plain 64-bit DLL is used.
+for a in (gui, cli):
+    a.binaries = [b for b in a.binaries if not ("portaudio-binaries" in b[0] and not b[0].endswith("libportaudio64bit.dll"))]
+    a.datas = [d for d in a.datas if not ("portaudio-binaries" in d[0] and not d[0].endswith("libportaudio64bit.dll"))]
 
 COLLECT(
     gui_exe, gui.binaries, gui.datas,

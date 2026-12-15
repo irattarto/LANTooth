@@ -1,6 +1,7 @@
 package com.lantooth
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -81,6 +82,7 @@ class PairingManager(context: Context, private val scope: CoroutineScope) {
         val pcName: String,
         val mediaChannels: Int,
         val dscp: Int,              // Wi-Fi priority the PC asks for
+        val pcIdHex: String,
     )
 
     private class Handshake(
@@ -112,7 +114,8 @@ class PairingManager(context: Context, private val scope: CoroutineScope) {
     /**
      * Listen on [sock] for a CONNECT_REQ from a PC. Returns [SessionInfo] once a
      * PC has proven it holds the trusted identity (CONNECT_CONFIRM), or null on
-     * overall timeout.
+     * overall timeout. [onRequestEnded] follows every [onConnectRequest] once the
+     * request is answered, expired or cancelled by the PC.
      */
     suspend fun listenOnSocket(
         sock: DatagramSocket,
@@ -120,9 +123,10 @@ class PairingManager(context: Context, private val scope: CoroutineScope) {
         ourStreamId: Int,
         timeoutMs: Long,
         onConnectRequest: (name: String, ip: String, idHex: String, code: String) -> Unit,
+        onRequestEnded: (idHex: String) -> Unit,
         onVersionMismatch: (name: String, ip: String, theirVersion: Int) -> Unit = { _, _, _ -> },
     ): SessionInfo? = withContext(Dispatchers.IO) {
-        val deadline = System.currentTimeMillis() + timeoutMs
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
         val buf = ByteArray(512)
         val handshakes = LinkedHashMap<String, Handshake>()   // commitment hex -> state
         sock.soTimeout = 2000
@@ -146,7 +150,7 @@ class PairingManager(context: Context, private val scope: CoroutineScope) {
                     trustStore.trust(idHex, name, ip)
                     Log.d(TAG, "Trusted $ip ($name)")
                 } else {
-                    rejectedRecently[idHex] = System.currentTimeMillis()
+                    rejectedRecently[idHex] = SystemClock.elapsedRealtime()
                     runCatching {
                         val keys = CryptoEngine.deriveSessionKeys(
                             identity.privateKey, hs.phEphPriv, hs.pcId, pcEph, identity.publicKey, hs.phEphPub,
@@ -160,21 +164,19 @@ class PairingManager(context: Context, private val scope: CoroutineScope) {
                 }
                 pendingDecisions.remove(idHex)
                 pendingCommit.remove(idHex)
+                onRequestEnded(idHex)
             }
         }
 
-        while (System.currentTimeMillis() < deadline) {
+        while (SystemClock.elapsedRealtime() < deadline) {
             val pkt = DatagramPacket(buf, buf.size)
             try {
                 sock.receive(pkt)
             } catch (_: SocketTimeoutException) {
                 continue
-            } catch (e: Exception) {
-                Log.w(TAG, "Socket error in listen loop: ${e.message}")
-                break
-            }
+            }   // any other socket error ends the listen; StreamService waits and starts over
 
-            val now = System.currentTimeMillis()
+            val now = SystemClock.elapsedRealtime()
             handshakes.entries.removeIf { now - it.value.createdAt > HANDSHAKE_TTL_MS && !pendingDecisions.containsKey(it.value.idHex) }
             rejectedRecently.entries.removeIf { now - it.value > REJECT_COOLDOWN_MS }
             versionRepliedAt.entries.removeIf { now - it.value > 60_000L }
@@ -212,7 +214,7 @@ class PairingManager(context: Context, private val scope: CoroutineScope) {
                 }
                 Log.d(TAG, "Session established with $ip (${hs.name})")
                 return@withContext SessionInfo(
-                    keys.phoneToPc, keys.pcToPhone, hs.pcAudioPort, hs.pcStreamId, ip, hs.name, hs.mediaChannels, hs.dscp,
+                    keys.phoneToPc, keys.pcToPhone, hs.pcAudioPort, hs.pcStreamId, ip, hs.name, hs.mediaChannels, hs.dscp, hs.idHex,
                 )
             }
 
@@ -347,7 +349,9 @@ class PairingManager(context: Context, private val scope: CoroutineScope) {
                 .putInt(ourStreamId)
                 .array() + identity.publicKey
             val reply = Protocol.CONNECT_ACCEPT + replyBody
-            sock.send(DatagramPacket(reply, reply.size, pkt.address, pkt.port))
+            // E.g. Wi-Fi dropped just now: the PC repeats its request, so just keep listening.
+            runCatching { sock.send(DatagramPacket(reply, reply.size, pkt.address, pkt.port)) }
+                .onFailure { Log.w(TAG, "Could not answer $ip: ${it.message}") }
         }
 
         null // timeout

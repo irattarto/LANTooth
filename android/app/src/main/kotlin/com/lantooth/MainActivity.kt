@@ -5,14 +5,21 @@ import android.content.ComponentName
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.lantooth.databinding.ActivityMainBinding
 import java.net.NetworkInterface
+
+private const val PREF_ASKED_NOTIFICATIONS = "asked_notifications"
 
 class MainActivity : AppCompatActivity() {
 
@@ -22,9 +29,34 @@ class MainActivity : AppCompatActivity() {
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { results ->
-        if (results.values.all { it }) startAndBindService()
-        else binding.tvStatus.text = "Microphone permission required"
+    ) {
+        // Only the microphone is essential (the service can't run without it).
+        if (!isGranted(Manifest.permission.RECORD_AUDIO)) {
+            binding.tvStatus.text = "Microphone permission required"
+            return@registerForActivityResult
+        }
+        if (missingNotifications()) {
+            Toast.makeText(this, "Notifications are off: pairing requests and media buttons only show inside the app.",
+                Toast.LENGTH_LONG).show()
+        }
+        startAndBindService()
+    }
+
+    private val serviceListener = object : StreamService.Listener {
+        override fun onConnectionChanged(connected: Boolean, pcIp: String) = runOnUiThread {
+            updateUi(connected, pcIp)
+            if (connected) openControlScreen(pcIp)
+        }
+        override fun onPendingRequestChanged(request: PendingConnectRequest?) = runOnUiThread {
+            // Posted from another thread: show what is pending now, not what was then.
+            updatePendingRequestUi(streamService?.pendingRequest)
+        }
+    }
+
+    // Keeps the IP address shown on screen right when the phone changes networks.
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) = runOnUiThread { showIps() }
+        override fun onLost(network: Network) = runOnUiThread { showIps() }
     }
 
     private val connection = object : ServiceConnection {
@@ -33,15 +65,7 @@ class MainActivity : AppCompatActivity() {
             streamService = svc
             serviceBound = true
 
-            svc.onStateChanged = { connected, pcIp ->
-                runOnUiThread {
-                    updateUi(connected, pcIp)
-                    if (connected) openControlScreen(pcIp)
-                }
-            }
-            svc.onPendingConnectRequest = { req ->
-                runOnUiThread { updatePendingRequestUi(req) }
-            }
+            svc.addListener(serviceListener)
             // Reflect current state immediately
             updateUi(svc.isConnected, svc.currentPcIp)
             updatePendingRequestUi(svc.pendingRequest)
@@ -80,12 +104,13 @@ class MainActivity : AppCompatActivity() {
         binding.root.padForSystemBars()
 
         binding.tvTitle.text = "${getString(R.string.app_name)} ${BuildConfig.VERSION_NAME}"
-        binding.tvIps.text = localIps().joinToString("\n")
+        getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(networkCallback)
+
+        binding.btnLicenses.setOnClickListener { showLicenses() }
 
         binding.btnToggleService.setOnClickListener {
             if (serviceBound) {
-                streamService?.onStateChanged = null
-                streamService?.onPendingConnectRequest = null
+                streamService?.removeListener(serviceListener)
                 stopService(Intent(this, StreamService::class.java))
                 unbindService(connection)
                 streamService = null
@@ -102,12 +127,17 @@ class MainActivity : AppCompatActivity() {
         if (!serviceBound) checkPermissionsAndStart()
     }
 
+    override fun onResume() {
+        super.onResume()
+        showIps()   // also covers changes the callback doesn't see, like the phone's own hotspot
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         // The service outlives this Activity — don't leave it holding callbacks
         // that reference (and leak) a destroyed Activity.
-        streamService?.onStateChanged = null
-        streamService?.onPendingConnectRequest = null
+        streamService?.removeListener(serviceListener)
+        getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(networkCallback)
         if (serviceBound) {
             runCatching { unbindService(connection) }
             serviceBound = false
@@ -117,15 +147,36 @@ class MainActivity : AppCompatActivity() {
     // ---------------------------------------------------------------------------
 
     private fun checkPermissionsAndStart() {
-        val needed = arrayOf(
-            Manifest.permission.RECORD_AUDIO,
-            Manifest.permission.POST_NOTIFICATIONS,
-        )
-        val missing = needed.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        val prefs = getPreferences(MODE_PRIVATE)
+        val missing = buildList {
+            if (!isGranted(Manifest.permission.RECORD_AUDIO)) add(Manifest.permission.RECORD_AUDIO)
+            // Asked once; refusing it is fine.
+            if (missingNotifications() && !prefs.getBoolean(PREF_ASKED_NOTIFICATIONS, false)) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+                prefs.edit().putBoolean(PREF_ASKED_NOTIFICATIONS, true).apply()
+            }
         }
         if (missing.isEmpty()) startAndBindService()
         else permissionLauncher.launch(missing.toTypedArray())
+    }
+
+    private fun isGranted(permission: String) =
+        ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+
+    private fun missingNotifications() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        !isGranted(Manifest.permission.POST_NOTIFICATIONS)
+
+    private fun showIps() {
+        binding.tvIps.text = localIps().joinToString("\n")
+    }
+
+    private fun showLicenses() {
+        val text = assets.open("THIRD-PARTY-NOTICES.txt").bufferedReader().use { it.readText() }
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("Open-source licences")
+            .setMessage(text)
+            .setPositiveButton("Close", null)
+            .show()
     }
 
     private fun startAndBindService() {
@@ -144,6 +195,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updatePendingRequestUi(req: PendingConnectRequest?) {
+        // On a small screen the request needs the room, and nothing may cover its buttons.
+        binding.statusCard.visibility = if (req == null) android.view.View.VISIBLE else android.view.View.GONE
+        for (b in listOf(binding.btnForgetPcs, binding.btnLicenses)) {
+            b.visibility = if (req == null) android.view.View.VISIBLE else android.view.View.INVISIBLE
+        }
         if (req == null) {
             binding.pendingRequestGroup.visibility = android.view.View.GONE
         } else {

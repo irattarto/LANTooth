@@ -2,11 +2,14 @@
 devices and stream options."""
 
 import json
+import logging
 import os
 import tempfile
 
 from appdata import app_data_dir
 from protocol import DEFAULT_DSCP, DSCP_VALUES
+
+_log = logging.getLogger(__name__)
 
 CONFIG_PATH = os.path.join(app_data_dir(), "gui_config.json")
 
@@ -28,11 +31,21 @@ def load_config() -> dict:
     try:
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
-    except (OSError, json.JSONDecodeError):
-        return {**_DEFAULTS, "recent_ips": []}  # fresh list, not the shared default
-    cfg = {**_DEFAULTS, **{k: v for k, v in data.items() if k in _DEFAULTS}}
-    if not isinstance(cfg["recent_ips"], list):
-        cfg["recent_ips"] = []
+        if not isinstance(data, dict):
+            raise ValueError("not a JSON object")
+    except OSError:
+        data = {}
+    except ValueError as e:   # bad JSON, bad UTF-8, wrong structure
+        backup = CONFIG_PATH + ".damaged"
+        _log.warning("settings unreadable (%s); using defaults, old file kept as %s", e, backup)
+        try:
+            os.replace(CONFIG_PATH, backup)
+        except OSError:
+            pass
+        data = {}
+    # A value of the wrong type falls back to its default.
+    cfg = {k: data[k] if type(data.get(k)) is type(v) else v for k, v in _DEFAULTS.items()}
+    cfg["recent_ips"] = [x for x in cfg["recent_ips"] if isinstance(x, str)]  # also: never the shared default list
     if cfg["dscp"] not in DSCP_VALUES:
         cfg["dscp"] = DEFAULT_DSCP
     return cfg

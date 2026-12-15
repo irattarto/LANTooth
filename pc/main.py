@@ -8,6 +8,7 @@ Usage:
   python main.py --loopback               # WASAPI loopback of default output (system audio)
   python main.py --playback M             # use playback device M for Android mic audio,
                                            #   skipping the interactive picker
+  python main.py --no-playback            # don't play the phone mic at all
   python main.py --mono                   # send mono instead of stereo to the phone
   python main.py --no-agc                 # play the phone mic without auto-levelling
   python main.py --exclusive              # exclusive-mode WASAPI playback (lowest latency)
@@ -25,10 +26,11 @@ import time
 
 import codec
 from appdata import setup_logging
-from audio_engine import list_capture_options, list_playback_options, list_devices
+from audio_engine import NO_PLAYBACK, list_capture_options, list_playback_options, list_devices
 from config import load_config, remember_ip
 from identity import load_or_create_identity
-from pairing import ConnectClient
+from pairing import ConnectClient, PairingRejected
+from priority import opt_out_of_throttling
 from protocol import DSCP_VALUES, PAIRING_PORT, PROTOCOL_VERSION
 from version import __version__
 from session import END_BYE, END_ERROR, connect_once, stream_session, SessionStats
@@ -61,7 +63,7 @@ def _ask_ip() -> str:
     while True:
         ip = input("  Phone IP: ").strip()
         try:
-            ipaddress.ip_address(ip)
+            ipaddress.IPv4Address(ip)
             return ip
         except ValueError:
             print("  Invalid IP address (e.g. 192.168.1.100).")
@@ -128,6 +130,8 @@ def _select_capture(args) -> tuple[str, int | None]:
 
 def _select_playback(args) -> int | None:
     """Return the device index to play the Android mic audio on, or None for system default."""
+    if args.no_playback:
+        return NO_PLAYBACK
     if args.playback is not None:
         return args.playback
 
@@ -185,7 +189,7 @@ def _print_stats(stats: SessionStats) -> None:
           f"bitrate={stats.bitrate // 1000}k redundancy={stats.redundancy}  "
           f"from_phone_mic: received={stats.received} loss={stats.mic_loss:.1%} recovered={stats.recovered} "
           f"concealed={stats.concealed} underruns={stats.underruns} stalls={stats.stalls} late={stats.late} "
-          f"trimmed={stats.trimmed} buffer={stats.target_depth * codec.FRAME_MS}ms "
+          f"trimmed={stats.trimmed} stretched={stats.stretched} buffer={stats.target_depth * codec.FRAME_MS}ms "
           f"decode_errors={stats.decode_errors}")
 
 
@@ -205,6 +209,8 @@ def main() -> None:
                         help="WASAPI loopback of the device given by --capture (or default output)")
     parser.add_argument("--playback", type=int, default=None, metavar="IDX",
                         help="Playback device for Android mic audio (skips the interactive picker)")
+    parser.add_argument("--no-playback", action="store_true",
+                        help="Don't play the phone mic (listen only, no echo of your own voice)")
     parser.add_argument("--mono", action="store_true",
                         help="Send mono instead of stereo to the phone")
     parser.add_argument("--no-agc", action="store_true",
@@ -231,7 +237,7 @@ def main() -> None:
 
     if args.android_ip:
         try:
-            ipaddress.ip_address(args.android_ip)
+            ipaddress.IPv4Address(args.android_ip)
         except ValueError:
             print(f"  Invalid --android-ip value: {args.android_ip!r}")
             sys.exit(1)
@@ -259,6 +265,7 @@ def main() -> None:
     print(f"  PC IP(s): {', '.join(_my_ips())}")
     print()
 
+    opt_out_of_throttling()
     identity_priv = load_or_create_identity()
     display_name = socket.gethostname()
     client = ConnectClient(confirm=_confirm_code)
@@ -283,6 +290,9 @@ def main() -> None:
                     client, android_ip, android_port, identity_priv, display_name,
                     media_channels=media_channels, dscp=dscp,
                 )
+            except PairingRejected as e:
+                print(f"  {e}. Run LANTooth again to retry.")
+                break
             except Exception as e:
                 print(f"  Connection failed: {e}")
                 time.sleep(2.0)

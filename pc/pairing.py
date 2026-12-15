@@ -60,6 +60,7 @@ from protocol import (
     CONNECT_REQ, CONNECT_PENDING, CONNECT_REVEAL, CONNECT_ACCEPT, CONNECT_REJECT,
     CONNECT_CONFIRM, CONNECT_READY, CONNECT_UNKNOWN, CONNECT_CANCEL,
     PROTOCOL_VERSION, REJECT_REASON_USER, REJECT_REASON_VERSION_MISMATCH, DEFAULT_DSCP,
+    is_oversized,
 )
 
 RESEND_INTERVAL_S = 2.0
@@ -72,6 +73,11 @@ _POLL_S = 0.25  # how quickly a stop request is noticed
 
 class ConnectCancelled(Exception):
     """connect() was aborted via its stop_event."""
+
+
+class PairingRejected(RuntimeError):
+    """A person said no, on either device. Callers must not retry by themselves: each
+    retry would put a new pairing request on the phone's screen."""
 
 
 @dataclass
@@ -129,7 +135,7 @@ class ConnectClient:
                 sock.sendto(CONNECT_CANCEL + pc_eph + cancel_mac(keys, pc_id, pc_eph, ph_id, ph_eph), addr)
             except OSError:
                 pass
-            raise RuntimeError("Pairing declined — the codes did not match")
+            raise PairingRejected("Pairing declined — the codes did not match")
         self._trust.pin(ph_id)
 
     def connect(
@@ -202,6 +208,10 @@ class ConnectClient:
                     # Windows reports an ICMP port-unreachable (app not running
                     # yet) as a reset on the next recv — just keep resending.
                     continue
+                except OSError as e:
+                    if is_oversized(e):
+                        continue
+                    raise
                 if src[0] != host:
                     continue
 
@@ -216,7 +226,7 @@ class ConnectClient:
                         entry = prompted.get(body[2:34])
                         if entry is not None and hmac.compare_digest(
                                 body[34:66], reject_mac(entry[0], pc_id, pc_eph, entry[1], body[2:34])):
-                            raise RuntimeError("Connection rejected on Android")
+                            raise PairingRejected("Connection rejected on the phone")
                     continue  # unauthenticated: anyone on the LAN could have sent it
 
                 if data.startswith((CONNECT_PENDING, CONNECT_ACCEPT, CONNECT_READY)):

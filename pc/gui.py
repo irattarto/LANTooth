@@ -28,11 +28,13 @@ from PIL import Image, ImageDraw, ImageTk
 from appdata import resource_path, setup_logging
 import codec
 from audio_engine import (
-    WASAPI_AVAILABLE, hostapi_name, hostapi_rank, is_wdm_ks, list_capture_options, list_playback_options,
+    NO_PLAYBACK, WASAPI_AVAILABLE, default_output_name, hostapi_name, hostapi_rank, is_wdm_ks, list_capture_options, list_playback_options,
+    same_output,
 )
 from config import forget_ip, load_config, remember_ip, save_config
 from identity import load_or_create_identity
-from pairing import ConnectCancelled, ConnectClient
+from pairing import ConnectCancelled, ConnectClient, PairingRejected
+from priority import opt_out_of_throttling
 from protocol import DSCP_VALUES, PAIRING_PORT
 import qos
 from version import __version__
@@ -46,6 +48,7 @@ RECONNECT_DELAY_S = 5.0
 CONNECT_ATTEMPT_TIMEOUT_S = 45.0   # first pairing needs time to compare the code on both devices
 SYSTEM_DEFAULT_PLAYBACK_LABEL = "System default (monitor only)"
 SYSTEM_DEFAULT_LOOPBACK_LABEL = "System default output [WASAPI loopback]"
+NO_PLAYBACK_LABEL = "Don't play the phone mic"
 DSCP_LABELS = {48: "48 (CS6) — voice queue on most access points (recommended)", 46: "46 (EF) — standard voice mark"}
 _ICON_FILE = "lantooth_icon.png"
 
@@ -171,6 +174,9 @@ class StreamWorker:
                     )
                 except ConnectCancelled:
                     break
+                except PairingRejected as e:
+                    final = f"{e} — press Connect to try again"
+                    break
                 except Exception as e:
                     status(f"Connect failed: {e}")
                     if self._stop.wait(RECONNECT_DELAY_S):
@@ -276,6 +282,7 @@ class LanToothGUI:
         ttk.Label(frm, text="PC → Phone  (your audio to send):").grid(row=1, column=0, sticky="w", **pad)
         self.capture_combo = ttk.Combobox(frm, state="readonly", width=46)
         self.capture_combo.grid(row=1, column=1, sticky="we", **pad)
+        self.capture_combo.bind("<<ComboboxSelected>>", lambda _e: self._update_playback_hint())
 
         self.stereo_var = tk.BooleanVar(value=bool(self.cfg.get("stereo", True)))
         ttk.Checkbutton(
@@ -371,12 +378,13 @@ class LanToothGUI:
             )
             self.capture_combo.current(default_i)
 
-        self.playback_options = [(None, SYSTEM_DEFAULT_PLAYBACK_LABEL, False)] + sorted(
+        self.playback_options = [(None, SYSTEM_DEFAULT_PLAYBACK_LABEL, False),
+                                 (NO_PLAYBACK, NO_PLAYBACK_LABEL, False)] + sorted(
             (opt for opt in list_playback_options() if not is_wdm_ks(opt[0])),
             key=lambda o: hostapi_rank(o[0]),
         )
         play_labels = [
-            name + (self._hostapi_suffix(idx) if idx is not None else "")
+            name + (self._hostapi_suffix(idx) if idx not in (None, NO_PLAYBACK) else "")
             for idx, name, _ in self.playback_options
         ]
         self.playback_combo["values"] = play_labels
@@ -411,7 +419,7 @@ class LanToothGUI:
         if i < 0 or not self.playback_options:
             self.playback_hint_var.set("")
             return
-        _, name, is_cable = self.playback_options[i]
+        idx, name, is_cable = self.playback_options[i]
         later = "  (Applies on the next Connect.)" if self.worker.is_running() else ""
         if is_cable:
             self.playback_hint_label.config(foreground="#888")
@@ -421,7 +429,18 @@ class LanToothGUI:
             )
             return
 
+        if idx == NO_PLAYBACK:
+            self.playback_hint_label.config(foreground="#888")
+            self.playback_hint_var.set(f"The phone mic is not played or passed to other apps.{later}")
+            return
+
         self.playback_hint_label.config(foreground="#B45309")
+        if self._echoes(idx, name):
+            self.playback_hint_var.set(
+                "⚠ You will hear yourself: the phone mic plays on the same device whose sound is sent to "
+                f"the phone. Choose “{NO_PLAYBACK_LABEL}”, a virtual cable, or another device above.{later}"
+            )
+            return
         cables = self._cable_indices()
         if cables:
             cable = self.playback_options[self._default_playback_index()][1]
@@ -435,6 +454,18 @@ class LanToothGUI:
                 "For that, install a virtual audio cable (e.g. VB-CABLE, vb-audio.com/Cable) and pick "
                 f"its “CABLE Input” here.{later}"
             )
+
+    def _echoes(self, play_idx: int | None, play_name: str) -> bool:
+        i = self.capture_combo.current()
+        if i < 0 or self.capture_options[i][0] != "wasapi":
+            return False
+        _, cap_idx, cap_name, _ = self.capture_options[i]
+        try:
+            return same_output(default_output_name() if cap_idx is None else cap_name,
+                               default_output_name() if play_idx is None else play_name)
+        except Exception as e:   # only a hint: never let a device query break the window
+            _log.info("echo check failed: %s", e)
+            return False
 
     # -----------------------------------------------------------------
     # Connect / disconnect
@@ -473,9 +504,9 @@ class LanToothGUI:
             self.status_var.set("Enter an Android IP first")
             return
         try:
-            ipaddress.ip_address(ip)
+            ipaddress.IPv4Address(ip)
         except ValueError:
-            self.status_var.set(f"Invalid IP address: {ip!r}")
+            self.status_var.set(f"Invalid IP address: {ip!r} (it looks like 192.168.1.100)")
             return
 
         backend, cap_idx = self._selected_capture()
@@ -570,6 +601,14 @@ class LanToothGUI:
 
     def _poll_queue(self) -> None:
         try:
+            self._drain_queue()
+        except Exception:   # one bad message must not end all further updates
+            _log.exception("GUI update failed")
+        finally:
+            self.root.after(200, self._poll_queue)
+
+    def _drain_queue(self) -> None:
+        try:
             while True:
                 kind, text, gen = self.msg_queue.get_nowait()
                 if gen != self.worker.generation:
@@ -597,7 +636,6 @@ class LanToothGUI:
                         self.stats_var.set("")
         except queue.Empty:
             pass
-        self.root.after(200, self._poll_queue)
 
     # -----------------------------------------------------------------
     # Tray
@@ -658,6 +696,7 @@ def main() -> None:
         root.withdraw()
         messagebox.showinfo("LANTooth", "LANTooth is already running — look for its tray icon.")
         return
+    opt_out_of_throttling()
     try:
         LanToothGUI().run()
     except Exception:

@@ -6,6 +6,9 @@
 #   LANTooth-<ver>-setup.exe      Windows installer (Inno Setup)
 #   LANTooth-<ver>-win64.zip      portable Windows build
 #   LANTooth-<ver>.apk            Android app, release-signed
+#   SHA256SUMS.txt                checksums of the above
+# plus a build attestation, which proves the files came from this workflow:
+#   gh attestation verify <file> --repo <owner>/<repo>
 #
 # Android signing uses repository secrets ANDROID_KEYSTORE_B64 (base64 of the
 # .jks), ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS.
@@ -26,17 +29,15 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  OPUS_VERSION: "1.5.2"
-  OPUS_SHA256: "65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1"
-
 jobs:
   version:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.v.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - id: v
         run: |
           version="$(tr -d '[:space:]' < VERSION)"
@@ -49,33 +50,24 @@ jobs:
     needs: version
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
 
-      - name: Build libopus (opus.dll) from the pinned release tarball
-        shell: pwsh
-        run: |
-          $v = $env:OPUS_VERSION
-          Invoke-WebRequest "https://downloads.xiph.org/releases/opus/opus-$v.tar.gz" -OutFile opus.tar.gz
-          if ((Get-FileHash opus.tar.gz -Algorithm SHA256).Hash -ne $env:OPUS_SHA256) { throw "opus tarball checksum mismatch" }
-          tar xzf opus.tar.gz
-          cmake -S "opus-$v" -B opus-build -A x64 `
-            -DOPUS_BUILD_SHARED_LIBRARY=ON -DOPUS_STATIC_RUNTIME=ON `
-            -DOPUS_BUILD_TESTING=OFF -DOPUS_BUILD_PROGRAMS=OFF
-          cmake --build opus-build --config Release
-          Copy-Item opus-build\Release\opus.dll pc\opus.dll
+      - uses: ./.github/actions/build-opus
 
       - name: Install Inno Setup
-        run: choco install innosetup --no-progress -y
+        run: choco install innosetup --version 6.7.1 --no-progress -y
 
       - name: Build exe, zip and installer
         shell: pwsh
         run: pc\build_exe.ps1 -Installer
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows
           path: |
@@ -87,9 +79,11 @@ jobs:
     needs: version
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "21"
@@ -109,11 +103,11 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon --console=plain
+          ./gradlew testDebugUnitTest assembleRelease --no-daemon --console=plain
           mkdir -p ../out
           cp app/build/outputs/apk/release/app-release.apk "../out/LANTooth-${{ needs.version.outputs.version }}.apk"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android
           path: out/LANTooth-${{ needs.version.outputs.version }}.apk
@@ -125,13 +119,25 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write       # for the build attestation
+      attestations: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
           merge-multiple: true
+
+      - name: Checksums
+        working-directory: artifacts
+        run: sha256sum LANTooth-* | tee SHA256SUMS.txt
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: artifacts/LANTooth-*
 
       - name: Release notes from CHANGELOG.md
         env:

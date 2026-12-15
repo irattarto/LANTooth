@@ -23,6 +23,7 @@ import codec
 CLICKS = 5
 INTERVAL_S = 1.0     # between clicks
 LISTEN_S = 0.9       # search window after each click (longest round trip we'd report)
+TIMEOUT_S = CLICKS * INTERVAL_S + LISTEN_S + 3.0   # give up if the clicks never got sent
 MIN_SCORE = 0.3      # normalized correlation needed to count as "heard"
 
 _TONE_HZ = 2000
@@ -62,6 +63,7 @@ class LatencyProbe:
         self._sent: list[float] = []         # send time of each click's first sample
         self._pending: np.ndarray | None = None
         self._next_click = self._clock()
+        self._deadline = self._next_click + TIMEOUT_S
         self._received: list[tuple[float, bytes]] = []
         self.active = True
 
@@ -90,7 +92,10 @@ class LatencyProbe:
 
     def poll(self) -> str | None:
         """Session loop: returns the result text once the test has finished."""
-        if not self.active or len(self._sent) < CLICKS or self._clock() < self._sent[-1] + LISTEN_S:
+        if not self.active:
+            return None
+        now = self._clock()
+        if now < self._deadline and (len(self._sent) < CLICKS or now < self._sent[-1] + LISTEN_S):
             return None
         self.active = False
         received, self._received = self._received, []

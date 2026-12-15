@@ -1,5 +1,55 @@
 # Changelog
 
+## [0.5.0] — unreleased
+
+Fewer dropouts, a safer mic, and many fixes. The protocol is still v6, so either
+app works with a 0.4 one, but some fixes need both sides updated.
+
+**Sound**
+- Both: the PC and phone clocks never run at exactly the same speed. When the
+  sender's clock was the slower one, playback ran dry about every four minutes. The
+  receiver now adds an inaudible 10 ms of sound when needed. With the opposite
+  drift, the extra delay that builds up is removed about 20 ms earlier.
+- Both: encoding and network work now runs at audio priority, so other busy
+  programs or apps disturb the sound less.
+- Phone: in *Mic only* mode the PC no longer sends audio the phone won't play.
+- PC: you can choose *Don't play the phone mic*, and the app warns when your own
+  voice would be sent back to the phone.
+- Phone: opening the control screen no longer restarts playback.
+
+**Microphone**
+- Phone: the mic is always muted when a session ends. A locked mic comes back on
+  only if the same PC reconnects within 30 seconds after a lost connection.
+- Phone: choosing *System default* for the mic or speaker now takes effect.
+- Phone: the chosen mic and speaker are remembered by device, not by a number that
+  changes when they are reconnected. Choose them once more after this update.
+
+**Connecting**
+- Phone: the app no longer stops answering PCs after a network error, and says so
+  when its port is in use.
+- Phone: a pairing request disappears when it has expired, and a clock change can
+  no longer end a session.
+- Phone: the control screen shows when the connection is gone, and the
+  notification shows the real status.
+- Phone: notification permission is optional, and the IP address shown follows
+  network changes.
+- PC: after you reject a pairing code, the app stops retrying.
+- PC: an oversized network packet could end a session or a connection attempt.
+
+**PC app**
+- After a lost connection, the PC's media player is paused, and later resumed, only if
+  it was really playing.
+- A damaged settings file no longer stops the app from starting. The old file is
+  kept next to it.
+- The latency test stops after a time limit instead of collecting sound forever.
+- The Wi-Fi priority setup no longer removes other programs' network settings.
+
+**Security and updates**
+- Updated Pillow (39 known vulnerabilities in the old version) and setuptools, plus
+  Opus 1.6.1 and the Android build tools. All PC packages are checked by hash.
+- Releases now include checksums and a build attestation.
+- Both apps include the licences of the open-source software they use.
+
 ## [0.4.2] — 2026-11-04 (test release)
 
 - Phone: the mic picker names built-in mics by position where the phone reports

@@ -27,13 +27,20 @@ class ControlActivity : AppCompatActivity() {
 
     private var micDevices: List<AudioDeviceInfo?> = emptyList()
     private var outputDevices: List<AudioDeviceInfo?> = emptyList()
-    private var micLocked = false
+    // Picker positions already in effect: the pickers also report the selection made when
+    // they are filled, which must not be taken for the user's choice.
+    private var micPosition = 0
+    private var outputPosition = 0
+
+    private val serviceListener = object : StreamService.Listener {
+        override fun onConnectionChanged(connected: Boolean, pcIp: String) = runOnUiThread { updateConnection() }
+        override fun onMicChanged() = runOnUiThread { updateMicButton(); updateLockButton() }
+    }
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
-            streamService = (binder as StreamService.LocalBinder).getService()
-            updateMicButton()
-            updateLockButton()
+            streamService = (binder as StreamService.LocalBinder).getService().also { it.addListener(serviceListener) }
+            updateConnection()
             updateModeButtons()
             populateMicSpinner()
             populateOutputSpinner()
@@ -64,18 +71,12 @@ class ControlActivity : AppCompatActivity() {
             when (event.action) {
                 android.view.MotionEvent.ACTION_DOWN -> {
                     view.parent?.requestDisallowInterceptTouchEvent(true)
-                    streamService?.setMicActive(true)
-                    updateMicButton()
+                    streamService?.setTalking(true)
                     true
                 }
                 android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
                     view.parent?.requestDisallowInterceptTouchEvent(false)
-                    // While locked the mic stays open on release — only btnMicLock
-                    // (or Disconnect) turns it off.
-                    if (!micLocked) {
-                        streamService?.setMicActive(false)
-                    }
-                    updateMicButton()
+                    streamService?.setTalking(false)   // a locked mic stays on
                     true
                 }
                 else -> false
@@ -84,10 +85,7 @@ class ControlActivity : AppCompatActivity() {
 
         // --- Mic lock (always-on) ---
         binding.btnMicLock.setOnClickListener {
-            micLocked = !micLocked
-            streamService?.setMicActive(micLocked)
-            updateMicButton()
-            updateLockButton()
+            streamService?.let { it.setMicLocked(!it.isMicLocked) }
         }
 
         // --- Media play/pause on the PC ---
@@ -108,8 +106,9 @@ class ControlActivity : AppCompatActivity() {
         // --- Microphone selection ---
         binding.spinnerMic.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: android.view.View?, position: Int, id: Long) {
-                val device = micDevices.getOrNull(position) ?: return
-                streamService?.setPreferredMic(device?.id)
+                if (position == micPosition || position !in micDevices.indices) return
+                micPosition = position
+                streamService?.setPreferredMic(micDevices[position])   // null = system default
             }
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
@@ -117,8 +116,9 @@ class ControlActivity : AppCompatActivity() {
         // --- Speaker (output device) selection ---
         binding.spinnerOutput.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: android.view.View?, position: Int, id: Long) {
-                val device = outputDevices.getOrNull(position) ?: return
-                streamService?.setPreferredOutput(device?.id)
+                if (position == outputPosition || position !in outputDevices.indices) return
+                outputPosition = position
+                streamService?.setPreferredOutput(outputDevices[position])   // null = system default
             }
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
@@ -136,7 +136,6 @@ class ControlActivity : AppCompatActivity() {
                     // service keeps listening. stopService() did nothing here while
                     // MainActivity was still bound — use MainActivity's Stop Service
                     // to shut the service down entirely.
-                    micLocked = false
                     streamService?.disconnectSession()
                     finish()
                 }
@@ -144,10 +143,20 @@ class ControlActivity : AppCompatActivity() {
         }
     }
 
+    /** Shows the live connection state; without a session the talk and media buttons do nothing. */
+    private fun updateConnection() {
+        val svc = streamService
+        val connected = svc?.isConnected == true
+        binding.tvHost.text = if (connected) svc?.currentPcIp else "Disconnected — waiting for PC…"
+        for (b in listOf(binding.btnMic, binding.btnMicLock, binding.btnPlayPause, binding.btnDisconnect)) b.isEnabled = connected
+        updateMicButton()
+        updateLockButton()
+    }
+
     private fun updateMicButton() {
         val active = streamService?.isMicActive ?: false
         binding.btnMic.text = when {
-            micLocked -> "Locked\nTalking"
+            streamService?.isMicLocked == true -> "Locked\nTalking"
             active -> "Talking…"
             else -> "Hold to\nTalk"
         }
@@ -155,7 +164,7 @@ class ControlActivity : AppCompatActivity() {
     }
 
     private fun updateLockButton() {
-        if (micLocked) {
+        if (streamService?.isMicLocked == true) {
             binding.btnMicLock.text = "Unlock"
             binding.btnMicLock.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.brand_primary))
             binding.btnMicLock.setTextColor(ContextCompat.getColor(this, R.color.brand_on_primary))
@@ -211,9 +220,9 @@ class ControlActivity : AppCompatActivity() {
             this, android.R.layout.simple_spinner_dropdown_item, labels
         )
 
-        val preferredId = svc.getPreferredMicId()
-        val selectedIndex = micDevices.indexOfFirst { it?.id == preferredId }
-        binding.spinnerMic.setSelection(if (selectedIndex >= 0) selectedIndex else 0)
+        val preferred = svc.getPreferredMic()?.id
+        micPosition = micDevices.indexOfFirst { it?.id == preferred }.coerceAtLeast(0)
+        binding.spinnerMic.setSelection(micPosition)
     }
 
     private fun micLabel(device: AudioDeviceInfo): String = when (device.type) {
@@ -240,9 +249,9 @@ class ControlActivity : AppCompatActivity() {
             this, android.R.layout.simple_spinner_dropdown_item, labels
         )
 
-        val preferredId = svc.getPreferredOutputId()
-        val selectedIndex = outputDevices.indexOfFirst { it?.id == preferredId }
-        binding.spinnerOutput.setSelection(if (selectedIndex >= 0) selectedIndex else 0)
+        val preferred = svc.getPreferredOutput()?.id
+        outputPosition = outputDevices.indexOfFirst { it?.id == preferred }.coerceAtLeast(0)
+        binding.spinnerOutput.setSelection(outputPosition)
     }
 
     private fun outputLabel(device: AudioDeviceInfo): String = when (device.type) {
@@ -265,11 +274,12 @@ class ControlActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        binding.tvHost.text = intent.getStringExtra("pc_ip") ?: ""
+        updateConnection()
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        streamService?.removeListener(serviceListener)
         unbindService(connection)
     }
 }

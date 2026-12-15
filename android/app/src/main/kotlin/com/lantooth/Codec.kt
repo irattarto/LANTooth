@@ -64,19 +64,20 @@ object Codec {
      * Output frames come from a small ring of reused buffers instead of a new array
      * per frame (100/s). A returned frame stays valid until DECODE_BUFFERS - 1 more
      * decode/conceal calls — the playback thread writes each frame out before
-     * pulling the next, and the jitter buffer holds at most two at once (trim crossfade).
+     * pulling the next, and the jitter buffer holds at most three at once (the frame
+     * being blended, the one before it and a trim's extra frame).
      */
-    class Decoder(val channels: Int) : AutoCloseable {
+    class Decoder(override val channels: Int) : FrameDecoder, AutoCloseable {
         private var handle = NativeOpus.decoderCreate(SAMPLE_RATE, channels)
             .also { check(it != 0L) { "opus_decoder_create failed" } }
-        val silence = ShortArray(FRAME_SAMPLES * channels)
+        override val silence = ShortArray(FRAME_SAMPLES * channels)
         private val buffers = Array(DECODE_BUFFERS) { ShortArray(FRAME_SAMPLES * channels) }
         private var next = 0
 
         private fun nextBuffer(): ShortArray = buffers[next].also { next = (next + 1) % DECODE_BUFFERS }
 
         @Synchronized
-        fun decode(opus: ByteArray): ShortArray {
+        override fun decode(opus: ByteArray): ShortArray {
             val out = nextBuffer()
             val n = NativeOpus.decode(handle, opus, out, FRAME_SAMPLES)
             check(n > 0) { "opus_decode error $n" }
@@ -85,7 +86,7 @@ object Codec {
 
         /** Opus PLC: synthesize a replacement for one lost frame. */
         @Synchronized
-        fun conceal(): ShortArray {
+        override fun conceal(): ShortArray {
             val out = nextBuffer()
             return if (NativeOpus.decode(handle, null, out, FRAME_SAMPLES) > 0) out else silence
         }

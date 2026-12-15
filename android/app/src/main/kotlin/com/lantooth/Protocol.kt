@@ -25,6 +25,10 @@ object Protocol {
     // every REPORT_INTERVAL_MS so the other side can adapt its redundancy/bitrate.
     const val CMD_REPORT: Byte        = 0x0C
     const val REPORT_INTERVAL_MS = 500L
+    // Phone -> PC, value 1/0: whether we play the PC's audio. In Mic-only mode we don't,
+    // and the PC stops sending it. Sent on every change and repeated with the keepalives
+    // (UDP may lose one). A PC that doesn't know the command ignores it.
+    const val CMD_MEDIA: Byte         = 0x0D
 
     const val PAIRING_PORT = 7890  // fixed UDP port the PC connects to (phone IP + this port)
     const val MAX_UDP_PAYLOAD = 1400

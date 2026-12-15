@@ -23,6 +23,20 @@ CMD_BYE           = 0x0B
 # every REPORT_INTERVAL_S so the other side can adapt its redundancy/bitrate.
 CMD_REPORT        = 0x0C
 REPORT_INTERVAL_S = 0.5
+# Phone -> PC, value 1/0: whether the phone plays the PC's audio. In Mic-only mode it
+# doesn't, and the PC stops sending it. Sent on every change and repeated with the
+# keepalives (UDP may lose one). A PC that doesn't know the command ignores it.
+CMD_MEDIA         = 0x0D
+
+WSAEMSGSIZE = 10040
+
+
+def is_oversized(e: OSError) -> bool:
+    """Windows reports a datagram larger than the recv buffer as an error. The packet is
+    discarded and the socket still works; anyone on the LAN can cause it, so it must
+    never end a receive loop."""
+    return getattr(e, "winerror", None) == WSAEMSGSIZE
+
 
 PAIRING_PORT = 7890  # fixed UDP port the PC connects to (phone IP + this port)
 MAX_UDP_PAYLOAD = 1400

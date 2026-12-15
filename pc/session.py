@@ -23,16 +23,18 @@ from typing import Callable
 import numpy as np
 
 import codec
-from audio_engine import AudioCapture, WasapiLoopbackCapture, AudioPlayback
+from audio_engine import NO_PLAYBACK, AudioCapture, WasapiLoopbackCapture, AudioPlayback, NullPlayback
 from jitter_buffer import JitterBuffer
 from latency_probe import LatencyProbe
 from link_quality import MONO_BITRATES, STEREO_BITRATES, SendAdapter
 from media_control import handle_control
+from media_state import MediaPauser
 from mic_agc import MicAgc
 from pairing import ConnectClient, SessionResult
+from priority import audio_thread
 from protocol import (
     pack_control, unpack_control, pack_audio, unpack_audio, pack_report, unpack_report, LinkReport,
-    CMD_KEEPALIVE, CMD_BYE, CMD_PLAY_PAUSE, CMD_REPORT, DEFAULT_DSCP, MAX_REDUNDANCY, REPORT_INTERVAL_S,
+    CMD_KEEPALIVE, CMD_BYE, CMD_MEDIA, CMD_REPORT, DEFAULT_DSCP, MAX_REDUNDANCY, REPORT_INTERVAL_S,
 )
 from stream import UDPStream
 
@@ -46,15 +48,14 @@ KEEPALIVE_INTERVAL_S = 1.0
 LIVENESS_TIMEOUT_S = 6.0
 STATS_INTERVAL_S = 2.0
 
-# When the link drops we send the same system play/pause media key the phone's
-# own button would, so whatever is playing on the PC stops instead of playing to
-# nobody. If a session comes back within RESUME_WINDOW_S we send it again to
-# resume; after that the pause is left alone (the user has likely moved on).
+# When the link drops, whatever is playing on the PC is paused (media_state.py)
+# instead of playing to nobody. If a session comes back within RESUME_WINDOW_S it is
+# resumed; after that the pause is left alone (the user has likely moved on).
 RESUME_WINDOW_S = 30.0
 _link_paused_at: float | None = None
+_media = MediaPauser()
 
-# Only pause if PC audio was actually playing: play/pause is a toggle, so
-# pressing it while nothing plays would start something instead. "Playing" means
+# Only pause if PC audio was actually reaching the phone. "Playing" means
 # the captured PCM had a sample above ACTIVE_PEAK within the last ACTIVE_WINDOW_S.
 ACTIVE_PEAK = 100          # int16 units, about -50 dBFS
 ACTIVE_WINDOW_S = 5.0
@@ -87,11 +88,19 @@ class SessionStats:
     concealed: int       #   lost, concealed
     underruns: int
     late: int
-    trimmed: int
+    trimmed: int         # frames cut / inserted against clock drift
+    stretched: int
     target_depth: int    # jitter buffer target, frames (x codec.FRAME_MS)
     decode_errors: int
     mic_loss: float      # phone -> PC packet loss we measure
     stalls: int          # phone -> PC underruns caused by the network
+
+
+def _quietly(fn: Callable[[], None]) -> None:
+    try:
+        fn()
+    except Exception as e:
+        _log.warning("cleanup: %s failed: %s", getattr(fn, "__qualname__", fn), e)
 
 
 def connect_once(
@@ -135,7 +144,13 @@ def connect_once(
     return session, our_stream_id, audio_sock
 
 
-def stream_session(
+def stream_session(*args, **kwargs) -> str:
+    """_stream_session() with the calling thread at audio priority while it runs."""
+    with audio_thread():
+        return _stream_session(*args, **kwargs)
+
+
+def _stream_session(
     android_ip: str,
     session: SessionResult,
     our_stream_id: int,
@@ -163,6 +178,7 @@ def stream_session(
     """
     last_recv = time.monotonic()
     bye_received = False
+    media_wanted = True    # False while the phone is in Mic-only mode (CMD_MEDIA)
     adapter = SendAdapter(MEDIA_BITRATES[media_channels])
     reports: "collections.deque[LinkReport]" = collections.deque(maxlen=8)  # recv thread -> session loop
 
@@ -184,11 +200,13 @@ def stream_session(
         jitter.push(seq, frames[0], frames[1:])
 
     def on_control(ctrl_bytes: bytes) -> None:
-        nonlocal last_recv, bye_received
+        nonlocal last_recv, bye_received, media_wanted
         last_recv = time.monotonic()
         cmd, val = unpack_control(ctrl_bytes)
         if cmd == CMD_BYE:
             bye_received = True
+        elif cmd == CMD_MEDIA:
+            media_wanted = val != 0
         elif cmd == CMD_REPORT:
             # Applied on the session loop: the encoder isn't safe to reconfigure mid-encode.
             report = unpack_report(ctrl_bytes)
@@ -220,7 +238,10 @@ def stream_session(
         probe.incoming(pcm)
         return agc.process(pcm) if agc else pcm
 
-    playback = AudioPlayback(pull_fn=pull_mic, device=playback_device, exclusive=exclusive_playback)
+    if playback_device == NO_PLAYBACK:
+        playback = NullPlayback(pull_mic)
+    else:
+        playback = AudioPlayback(pull_fn=pull_mic, device=playback_device, exclusive=exclusive_playback)
 
     try:
         stream.start()
@@ -228,23 +249,28 @@ def stream_session(
         playback.start()
     except Exception as e:
         on_status(f"Audio device error: {e}")
-        capture.stop()
-        playback.stop()
+        _quietly(capture.stop)
+        _quietly(playback.stop)
         stream.send_control(pack_control(CMD_BYE))
-        stream.stop()
+        _quietly(stream.stop)
+        encoder.close()
         return END_ERROR
 
     # Link restored shortly after we paused the PC's media: resume it.
     global _link_paused_at
     paused_at, _link_paused_at = _link_paused_at, None
     if paused_at is not None and time.monotonic() - paused_at <= RESUME_WINDOW_S:
-        handle_control(CMD_PLAY_PAUSE)
-        _log.info("link restored; resumed media playback")
+        _media.resume()
+    else:
+        _media.forget()
 
     sent_count = 0
     seq = 0
     history: "collections.deque[bytes]" = collections.deque(maxlen=MAX_REDUNDANCY)  # frames seq-1, seq-2, ...
     last_frame_at: float | None = None
+    captured_at = float("-inf")     # last time capture delivered a frame
+    silence_due = 0.0
+    silence = bytes(codec.frame_bytes(media_channels))
     last_stats = time.monotonic()
     last_keepalive = time.monotonic()
     last_report = time.monotonic()
@@ -258,14 +284,29 @@ def stream_session(
             sent=sent_count, phone_loss=adapter.peer_loss, bitrate=adapter.bitrate,
             redundancy=adapter.redundancy, received=jitter.received, recovered=jitter.recovered,
             concealed=jitter.concealed, underruns=jitter.underruns, late=jitter.late,
-            trimmed=jitter.trimmed, target_depth=jitter.target_depth,
+            trimmed=jitter.trimmed, stretched=jitter.stretched, target_depth=jitter.target_depth,
             decode_errors=jitter.decode_errors, mic_loss=mic_loss, stalls=jitter.stalls,
         )
 
     try:
         while not should_stop():
-            pcm = capture.read(timeout=0.02)
+            pcm = capture.read(timeout=0.005 if probe.active else 0.02)
             if pcm:
+                captured_at = time.monotonic()
+            elif probe.active and media_wanted:
+                # The PC is playing nothing, so loopback delivers nothing: carry the
+                # latency test's clicks on silence, at the real-time rate.
+                idle = time.monotonic()
+                if idle - captured_at > SEQ_GAP_S and idle >= silence_due:
+                    pcm = silence
+                    silence_due = max(silence_due + _FRAME_S, idle - SEQ_GAP_S)
+            if pcm and not media_wanted:
+                # The phone isn't playing: send nothing, but count the frame slot, so this
+                # looks like a pause (a seq jump) when it wants audio again.
+                seq += 1
+                last_frame_at = captured_at
+                history.clear()
+            elif pcm:
                 got_at = time.monotonic()
                 if np.abs(np.frombuffer(pcm, dtype=np.int16)).max(initial=0) > ACTIVE_PEAK:
                     last_active = got_at
@@ -310,8 +351,11 @@ def stream_session(
 
             if latency_test is not None and latency_test.is_set() and not probe.active:
                 latency_test.clear()
-                probe.start()
-                on_status("Latency test running — phone on loudspeaker, hold Talk…")
+                if media_wanted:
+                    probe.start()
+                    on_status("Latency test running — phone on loudspeaker, hold Talk…")
+                else:
+                    on_status("Latency test: switch the phone to Headset mode first")
             result = probe.poll()
             if result:
                 if probe.last_ms is not None:
@@ -335,7 +379,7 @@ def stream_session(
                 reason = END_TIMEOUT
                 on_status("Connection lost — reconnecting…")
                 if now - last_active <= ACTIVE_WINDOW_S:
-                    handle_control(CMD_PLAY_PAUSE)
+                    _media.pause()
                     _link_paused_at = now
                 break
 
@@ -343,14 +387,16 @@ def stream_session(
                 last_stats = now
                 on_stats(stats())
     finally:
-        capture.stop()
-        playback.stop()
+        # Each step on its own: a device that was unplugged may fail to stop, which must
+        # not keep the socket open or the phone waiting for its BYE.
+        _quietly(capture.stop)
+        _quietly(playback.stop)
         if reason == END_STOPPED:
             # UDP: send a few copies so a single lost packet doesn't leave the
             # phone waiting out its liveness timeout.
             for _ in range(3):
                 stream.send_control(pack_control(CMD_BYE))
-        stream.stop()
+        _quietly(stream.stop)
         encoder.close()
         s = stats()
         _log.info("session ended (%s): %s", reason, s)

@@ -1,5 +1,6 @@
 package com.lantooth
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
@@ -39,6 +40,32 @@ private val NON_LISTENING_OUTPUT_TYPES = setOf(
     AudioDeviceInfo.TYPE_FM,
     AudioDeviceInfo.TYPE_REMOTE_SUBMIX,
 )
+
+/**
+ * What is saved for a chosen mic/speaker. Android's device id is only valid while the
+ * device stays connected, so remember what the device is instead.
+ */
+data class SavedDevice(val type: Int, val address: String, val name: String) {
+    constructor(d: AudioDeviceInfo) : this(d.type, d.address, d.productName?.toString() ?: "")
+
+    fun encode() = "$type\n$address\n$name"
+
+    /**
+     * Index of this device in [available], or -1. Several built-in mics differ only by
+     * address ("bottom", "back"). Other devices may get a new address when plugged in
+     * again (USB) or hide it (Bluetooth), so there the name decides.
+     */
+    fun indexIn(available: List<SavedDevice>): Int {
+        val exact = available.indexOf(this)
+        if (exact >= 0 || type == AudioDeviceInfo.TYPE_BUILTIN_MIC) return exact
+        return available.indexOfFirst { it.type == type && it.name == name }
+    }
+
+    companion object {
+        fun decode(s: String): SavedDevice? = s.split("\n", limit = 3).takeIf { it.size == 3 }
+            ?.let { (type, address, name) -> type.toIntOrNull()?.let { SavedDevice(it, address, name) } }
+    }
+}
 
 /** An audio output, opened, used and closed by the playback thread only. */
 private interface PcmSink : AutoCloseable {
@@ -279,6 +306,7 @@ class AudioEngine(context: Context) {
      * stereo. Request stereo and take one channel ourselves; the rest of the
      * pipeline only ever sees mono frames.
      */
+    @SuppressLint("MissingPermission")   // MainActivity asks before starting the service; a refusal is caught below
     private fun openSource(): PcmSource? {
         val deviceId = preferredInputDevice?.id ?: 0
         if (!aaudioInputBlocked) {
@@ -338,6 +366,7 @@ class AudioEngine(context: Context) {
      */
     @Synchronized
     fun setPreferredOutputDevice(device: AudioDeviceInfo?) {
+        if (device?.id == preferredOutputDevice?.id) return
         preferredOutputDevice = device
         playbackSource?.let { startPlayback(it) }
     }

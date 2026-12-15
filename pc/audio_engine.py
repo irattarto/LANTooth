@@ -1,5 +1,7 @@
 import logging
 import queue
+import threading
+import time
 
 import numpy as np
 import sounddevice as sd
@@ -375,6 +377,59 @@ class AudioPlayback:
             self._stream.stop()
             self._stream.close()
             self._stream = None
+
+
+NO_PLAYBACK = -1   # playback device: take the mic audio but play it nowhere
+
+
+class NullPlayback:
+    """Stands in for AudioPlayback when the phone mic should not be played: keeps
+    pulling at the real-time rate so the jitter buffer and its reports stay normal."""
+
+    output_latency = 0.0
+
+    def __init__(self, pull_fn):
+        self._pull_fn = pull_fn
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, daemon=True, name="lantooth-null-out")
+        self._thread.start()
+
+    def _run(self) -> None:
+        due = time.monotonic()
+        while not self._stop.is_set():
+            self._pull_fn()
+            due += FRAME_MS / 1000.0
+            wait = due - time.monotonic()
+            if wait > 0:
+                self._stop.wait(wait)
+            elif wait < -1.0:      # the PC slept
+                due = time.monotonic()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+
+
+def _base_name(name: str) -> str:
+    for suffix in (" [WASAPI loopback]", " [Loopback]"):
+        name = name.removesuffix(suffix)
+    return name.strip()
+
+
+def default_output_name() -> str:
+    device = wasapi_default_output()
+    return sd.query_devices(device)["name"] if device is not None else ""
+
+
+def same_output(loopback_name: str, playback_name: str) -> bool:
+    """Whether a loopback source records the output the phone mic plays on, which sends
+    the user's voice back to the phone. MME cuts names at 31 characters."""
+    a, b = _base_name(loopback_name), _base_name(playback_name)
+    return bool(a and b) and (a == b or (min(len(a), len(b)) >= 31 and (a.startswith(b) or b.startswith(a))))
 
 
 _SYSAUDIO_HINTS = ("stereo mix", "what u hear", "wave out mix", "loopback")

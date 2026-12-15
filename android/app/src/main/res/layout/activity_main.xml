@@ -128,9 +128,22 @@
         android:layout_width="0dp"
         android:layout_height="48dp"
         android:layout_marginBottom="4dp"
+        android:maxLines="1"
+        android:paddingHorizontal="4dp"
         android:text="Forget paired PCs"
         app:layout_constraintBottom_toTopOf="@id/btnToggleService"
         app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toStartOf="@id/btnLicenses" />
+
+    <Button
+        android:id="@+id/btnLicenses"
+        style="@style/Widget.Material3.Button.TextButton"
+        android:layout_width="wrap_content"
+        android:layout_height="48dp"
+        android:layout_marginBottom="4dp"
+        android:text="Licences"
+        app:layout_constraintBottom_toTopOf="@id/btnToggleService"
+        app:layout_constraintStart_toEndOf="@id/btnForgetPcs"
         app:layout_constraintEnd_toEndOf="parent" />
 
     <Button

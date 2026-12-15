@@ -32,6 +32,12 @@ as [VB-CABLE](https://vb-audio.com/Cable/). In LANTooth, choose *CABLE Input*
 as the phone-mic output. In Discord, Zoom or similar, pick *CABLE Output* as
 the microphone.
 
+**Only listening?** Choose *Don't play the phone mic* as the phone-mic output.
+If the mic plays on the same device LANTooth captures, you hear your own voice on
+the phone; the PC app warns about that.
+
+**Only talking?** Choose *Mic only* on the phone. The PC then stops sending audio.
+
 ## Better sound on Wi-Fi
 
 LANTooth measures the connection while it streams. When packets get lost it
@@ -62,11 +68,19 @@ until the link is clean again. Your network setup still matters most:
 | PC self-test | — | `pc\.venv\Scripts\python pc\selftest.py` |
 | Android unit tests | Android SDK | `cd android && gradlew testDebugUnitTest` |
 
-To run the PC app from source: `pip install -r pc/requirements.txt`, then
+To run the PC app from source: `pip install --require-hashes -r pc/requirements-lock.txt`, then
 `python pc/gui.py` (GUI) or `python pc/main.py --help` (CLI).
 
 A signed Android release build needs `android/keystore.properties` (not in the
 repo; see `android/app/build.gradle.kts`).
+
+PC package versions are pinned with hashes in `pc/requirements-lock.txt` (app) and
+`pc/requirements-build-lock.txt` (app and build tools). After changing
+`requirements.txt` or `requirements-build.txt`, regenerate both with
+`pip-compile --generate-hashes --allow-unsafe` on Windows with Python 3.13.
+
+[CI](.github/workflows/ci.yml) runs the PC self-test and the Android tests on
+every push to `main`. Undecided ideas are in [TODO.md](TODO.md).
 
 ## Releasing
 
@@ -76,4 +90,11 @@ The version lives in the `VERSION` file.
 2. Commit, then push a tag: `git tag v<version> && git push origin v<version>`.
 
 The [Release workflow](.github/workflows/release.yml) builds the installer,
-the zip and the signed APK, then publishes the GitHub release.
+the zip and the signed APK, then publishes the GitHub release with checksums and a
+build attestation. To check that a download really came from this repository:
+`gh attestation verify <file> --repo <owner>/<repo>`.
+
+## Third-party software
+
+The phone app lists its open-source licences under **Licences**. The PC app has
+them in `_internal\licenses` in its install folder.

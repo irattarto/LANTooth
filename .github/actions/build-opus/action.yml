@@ -1,0 +1,23 @@
+name: Build libopus
+description: Builds pc\opus.dll from the official release tarball, pinned by SHA-256
+
+runs:
+  using: composite
+  steps:
+    - shell: pwsh
+      env:
+        # Keep in step with android/app/src/main/cpp/CMakeLists.txt
+        OPUS_VERSION: "1.6.1"
+        OPUS_SHA256: "6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1"
+      run: |
+        $v = $env:OPUS_VERSION
+        Invoke-WebRequest "https://downloads.xiph.org/releases/opus/opus-$v.tar.gz" -OutFile opus.tar.gz
+        if ((Get-FileHash opus.tar.gz -Algorithm SHA256).Hash -ne $env:OPUS_SHA256) { throw "opus tarball checksum mismatch" }
+        tar xzf opus.tar.gz
+        cmake -S "opus-$v" -B opus-build -A x64 `
+          -DOPUS_BUILD_SHARED_LIBRARY=ON -DOPUS_STATIC_RUNTIME=ON `
+          -DOPUS_BUILD_TESTING=OFF -DOPUS_BUILD_PROGRAMS=OFF
+        if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
+        cmake --build opus-build --config Release
+        if ($LASTEXITCODE -ne 0) { throw "cmake build failed" }
+        Copy-Item opus-build\Release\opus.dll pc\opus.dll

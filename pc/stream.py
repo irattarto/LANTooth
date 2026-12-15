@@ -14,11 +14,12 @@ import threading
 from typing import Callable
 
 from protocol import (
-    Packet, pack_packet, unpack_packet,
+    Packet, pack_packet, unpack_packet, is_oversized,
     TYPE_AUDIO_PC_TO_ANDROID, TYPE_AUDIO_ANDROID_TO_PC, TYPE_CONTROL,
 )
 from crypto import PacketCipher, AntiReplayWindow
 from link_quality import LinkMeter
+from priority import audio_thread
 
 
 class UDPStream:
@@ -55,7 +56,7 @@ class UDPStream:
 
     def start(self) -> None:
         self._running = True
-        self._thread = threading.Thread(target=self._recv_loop, daemon=True, name="lantooth-recv")
+        self._thread = threading.Thread(target=self._run_recv, daemon=True, name="lantooth-recv")
         self._thread.start()
 
     def stop(self) -> None:
@@ -87,6 +88,10 @@ class UDPStream:
         except OSError:
             pass
 
+    def _run_recv(self) -> None:
+        with audio_thread():
+            self._recv_loop()
+
     def _recv_loop(self) -> None:
         self._sock.settimeout(0.5)
         while self._running:
@@ -100,7 +105,9 @@ class UDPStream:
                 # still works — ending the loop here would turn a momentary hiccup
                 # (phone app restarting its socket, a router blip) into a dead session.
                 continue
-            except OSError:
+            except OSError as e:
+                if is_oversized(e):
+                    continue
                 break  # socket closed by stop()
 
             # Reject packets not from the paired peer

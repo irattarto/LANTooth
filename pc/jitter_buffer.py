@@ -31,7 +31,10 @@ and held for PEAK_HOLD_S after the last one. After a sender pause the packets
 arrive on time again, so a pause never raises the target. When the buffer sits above target for a while (a burst arrived, or
 sender/receiver clock drift accumulated) one frame is dropped to bring the
 latency back down — preferably during a quiet frame, and always crossfaded into
-the following one so the cut is inaudible.
+the following one so the cut is inaudible. The opposite drift (the sender's clock
+is the slower one) would empty the buffer until it ran dry every few minutes, so
+when it has been nearly empty for a while one extra frame is blended in between
+two real ones, the mirror image of a trim.
 
 All depths/durations are given in milliseconds and converted to frames, so they
 stay the same if codec.FRAME_MS changes.
@@ -60,9 +63,10 @@ MIN_DEPTH = _frames(20)          # floor for the target cushion
 MAX_DEPTH = _frames(160)
 DEFAULT_DEPTH = _frames(40)      # until enough arrivals have been measured
 PLC_FRAMES = _frames(60)         # Opus PLC ticks before fading to silence
-TRIM_MARGIN = _frames(30)        # above target tolerated before trimming...
+TRIM_MARGIN = _frames(10)        # above target tolerated before trimming...
 TRIM_AFTER_TICKS = _frames(1000)  # ...for this long, then trim on a quiet frame...
 TRIM_FORCE_TICKS = _frames(2000)  # ...or on any frame once it has lasted this long
+STRETCH_WINDOW = _frames(1000)   # ticks over which a shortage is judged; then wait this long for a quiet frame
 MAX_FRAMES = _frames(1280)       # hard cap on buffered frames
 
 # A frame whose peak is below this (int16, about -40 dBFS) counts as quiet:
@@ -116,6 +120,12 @@ class JitterBuffer:
         self._conceal_run = 0
         self._silent = True                 # last output was silence (not PLC/audio)
         self._over_ticks = 0
+        self._low_ticks = 0                 # ticks in the current shortage window...
+        self._low_sum = 0                   # ...and the frames left after each of them
+        self._low_min = MAX_FRAMES
+        self._stretch_wait = 0              # ticks left to find a quiet frame; 0 = no stretch due
+        self._prev: bytes | None = None     # last real frame played, None after concealment
+        self._held: bytes | None = None     # decoded frame displaced by a stretch, due next
 
         self._transits: collections.deque[float] = collections.deque(maxlen=TRANSIT_WINDOW)
         self._last_arrival: float | None = None
@@ -132,7 +142,8 @@ class JitterBuffer:
         self.concealed = 0      # real losses concealed
         self.underruns = 0
         self.late = 0           # arrived after their play slot
-        self.trimmed = 0        # dropped to cut latency
+        self.trimmed = 0        # dropped to cut latency (the sender's clock is faster)
+        self.stretched = 0      # inserted to keep the cushion (the sender's clock is slower)
         self.stalls = 0         # underruns caused by late packets (not a sender pause)
         self.decode_errors = 0
 
@@ -204,6 +215,10 @@ class JitterBuffer:
 
     def pop_pcm(self) -> bytes:
         with self._lock:
+            if self._held is not None:
+                pcm, self._held = self._held, None
+                self._prev = pcm
+                return pcm
             if self._buffering:
                 if len(self._frames) < self.target_depth:
                     return self._conceal()
@@ -243,9 +258,14 @@ class JitterBuffer:
             if self._silent:
                 self._silent = False
                 pcm = _ramp(pcm, self._dec.channels, rising=True)
-            return self._maybe_trim(pcm)
+            out = self._maybe_stretch(self._maybe_trim(pcm))
+            if self._held is None:
+                self._prev = out
+            return out
 
     def _conceal(self) -> bytes:
+        self._prev = None
+        self._reset_shortage()
         self._conceal_run += 1
         if self._last_played is None or self._conceal_run > PLC_FRAMES or self._silent:
             self._silent = True
@@ -262,6 +282,39 @@ class JitterBuffer:
             self.decode_errors += 1
             _log.warning("decode failed: %s", e)
             return self._dec.conceal()
+
+    def _reset_shortage(self) -> None:
+        self._low_ticks = self._low_sum = self._stretch_wait = 0
+        self._low_min = MAX_FRAMES
+
+    def _maybe_stretch(self, pcm: bytes) -> bytes:
+        """Called with the frame about to be played; returns what to play instead.
+
+        If the buffer stayed well short of its target over a whole window, play one
+        blended frame first and `pcm` a tick later. The blend starts as `pcm` (which
+        continues the previous frame) and ends as the previous frame (which `pcm`
+        continues), so both edges are seamless."""
+        left = len(self._frames)
+        if self._stretch_wait:
+            if left > self.target_depth:     # refilled by itself (a burst arrived)
+                self._reset_shortage()
+                return pcm
+            self._stretch_wait -= 1
+            if self._prev is None or (self._stretch_wait and _peak(pcm) >= QUIET_PEAK):
+                return pcm
+            self._reset_shortage()
+            self.stretched += 1
+            self._held = pcm
+            return _crossfade(pcm, self._prev, self._dec.channels)
+        self._low_ticks += 1
+        self._low_sum += left
+        self._low_min = min(self._low_min, left)
+        if self._low_ticks >= STRETCH_WINDOW:
+            short = self._low_min == 0 and self._low_sum < self._low_ticks * (self.target_depth - 1) / 2
+            self._reset_shortage()
+            if short:
+                self._stretch_wait = STRETCH_WINDOW
+        return pcm
 
     def _maybe_trim(self, pcm: bytes) -> bytes:
         """Called with the frame about to be played; returns what to play instead."""

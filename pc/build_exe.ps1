@@ -24,8 +24,9 @@ if (-not (Test-Path $py)) {
     & $base -m venv .venv
 }
 
-& $py -m pip install --quiet --upgrade pip
-& $py -m pip install --quiet -r requirements-lock.txt -r requirements-build.txt
+# Exact versions, checked against the hashes in the lock file.
+& $py -m pip install --quiet --require-hashes -r requirements-build-lock.txt
+if ($LASTEXITCODE -ne 0) { throw "Installing the pinned packages failed." }
 
 & $py selftest.py
 if ($LASTEXITCODE -ne 0) { throw "selftest.py failed - not building." }

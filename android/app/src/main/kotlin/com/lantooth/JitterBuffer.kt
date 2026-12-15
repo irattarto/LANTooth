@@ -14,9 +14,10 @@ private val MIN_DEPTH = frames(20)           // floor for the target cushion
 private val MAX_DEPTH = frames(160)
 private val DEFAULT_DEPTH = frames(40)       // until enough arrivals have been measured
 private val PLC_FRAMES = frames(60)          // Opus PLC ticks before fading to silence
-private val TRIM_MARGIN = frames(30)         // above target tolerated before trimming...
+private val TRIM_MARGIN = frames(10)         // above target tolerated before trimming...
 private val TRIM_AFTER_TICKS = frames(1000)  // ...for this long, then trim on a quiet frame...
 private val TRIM_FORCE_TICKS = frames(2000)  // ...or on any frame once it has lasted this long
+private val STRETCH_WINDOW = frames(1000)    // ticks over which a shortage is judged; then wait this long for a quiet frame
 private val MAX_FRAMES = frames(1280)        // hard cap on buffered frames
 // A frame whose peak is below this (about -40 dBFS) counts as quiet.
 private const val QUIET_PEAK = 330
@@ -29,6 +30,14 @@ private val MIN_TRANSIT_SAMPLES = frames(500)
 private const val SENDER_PAUSE_S = 1.0
 // How long a stall keeps the target raised to the depth that would have covered it.
 private const val PEAK_HOLD_S = 20.0
+
+/** What the jitter buffer needs from a decoder ([Codec.Decoder]; a fake one in the unit tests). */
+interface FrameDecoder {
+    val channels: Int
+    val silence: ShortArray
+    fun decode(opus: ByteArray): ShortArray
+    fun conceal(): ShortArray
+}
 
 /**
  * Adaptive jitter buffer for an incoming Opus stream — same algorithm as the PC's
@@ -54,10 +63,13 @@ private const val PEAK_HOLD_S = 20.0
  * last one, since short periodic Wi-Fi stalls fall under the percentile;
  * when the buffer sits above target for a while (burst, clock drift) one frame
  * is dropped to bring latency back down — preferably a quiet one, and always
- * crossfaded into the next so the cut is inaudible.
+ * crossfaded into the next so the cut is inaudible. With the opposite drift (the
+ * sender's clock is the slower one) the buffer would empty until it ran dry every
+ * few minutes, so when it has been nearly empty for a while one extra frame is
+ * blended in between two real ones, the mirror image of a trim.
  */
 class JitterBuffer(
-    private val decoder: Codec.Decoder,
+    private val decoder: FrameDecoder,
     private val clock: () -> Double = { SystemClock.elapsedRealtimeNanos() / 1e9 },
 ) {
     private val frames = HashMap<Long, ByteArray>()
@@ -67,6 +79,12 @@ class JitterBuffer(
     private var concealRun = 0
     private var silent = true   // last output was silence (not PLC/audio)
     private var overTicks = 0
+    private var lowTicks = 0                 // ticks in the current shortage window...
+    private var lowSum = 0                   // ...and the frames left after each of them
+    private var lowMin = MAX_FRAMES
+    private var stretchWait = 0              // ticks left to find a quiet frame; 0 = no stretch due
+    private var prev: ShortArray? = null     // last real frame played, null after concealment
+    private var held: ShortArray? = null     // decoded frame displaced by a stretch, due next
 
     private val transits = DoubleArray(TRANSIT_WINDOW)
     private var transitCount = 0
@@ -92,6 +110,8 @@ class JitterBuffer(
     @Volatile var late = 0
         private set
     @Volatile var trimmed = 0
+        private set
+    @Volatile var stretched = 0      // frames inserted to keep the cushion (the sender's clock is slower)
         private set
     @Volatile var decodeErrors = 0
         private set
@@ -183,6 +203,11 @@ class JitterBuffer(
 
     @Synchronized
     fun popPcm(): ShortArray {
+        held?.let {
+            held = null
+            prev = it
+            return it
+        }
         if (buffering) {
             if (frames.size < targetDepth) return conceal()
             buffering = false
@@ -225,10 +250,14 @@ class JitterBuffer(
             silent = false
             ramp(pcm, rising = true)
         }
-        return maybeTrim(pcm)
+        val out = maybeStretch(maybeTrim(pcm))
+        if (held == null) prev = out
+        return out
     }
 
     private fun conceal(): ShortArray {
+        prev = null
+        resetShortage()
         concealRun++
         if (lastPlayed == null || concealRun > PLC_FRAMES || silent) {
             silent = true
@@ -245,6 +274,46 @@ class JitterBuffer(
         decodeErrors++
         Log.w(TAG, "decode failed: ${e.message}")
         decoder.conceal()
+    }
+
+    private fun resetShortage() {
+        lowTicks = 0
+        lowSum = 0
+        lowMin = MAX_FRAMES
+        stretchWait = 0
+    }
+
+    /**
+     * Called with the frame about to be played; returns what to play instead. If the
+     * buffer stayed well short of its target over a whole window, play one blended
+     * frame first and [pcm] a tick later. The blend starts as [pcm] (which continues
+     * the previous frame) and ends as the previous frame (which [pcm] continues), so
+     * both edges are seamless. The decoder's buffer ring keeps both frames valid.
+     */
+    private fun maybeStretch(pcm: ShortArray): ShortArray {
+        val left = frames.size
+        if (stretchWait > 0) {
+            if (left > targetDepth) {     // refilled by itself (a burst arrived)
+                resetShortage()
+                return pcm
+            }
+            stretchWait--
+            val before = prev
+            if (before == null || (stretchWait > 0 && peak(pcm) >= QUIET_PEAK)) return pcm
+            resetShortage()
+            stretched++
+            held = pcm
+            return crossfade(pcm, before)
+        }
+        lowTicks++
+        lowSum += left
+        lowMin = minOf(lowMin, left)
+        if (lowTicks >= STRETCH_WINDOW) {
+            val short = lowMin == 0 && lowSum < lowTicks * (targetDepth - 1) / 2.0
+            resetShortage()
+            if (short) stretchWait = STRETCH_WINDOW
+        }
+        return pcm
     }
 
     /** Called with the frame about to be played; returns what to play instead. */
