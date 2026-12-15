@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.5.2] — 2026-12-15 (test release)
+## [0.5.2] — 2026-12-15
 
 - Fixed (phone): after disconnecting on the PC, the control screen stayed open with
   every button greyed out, so the app seemed to hang. It now returns to the main
