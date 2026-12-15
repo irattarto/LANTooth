@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.5.0] — unreleased
+## [0.5.0] — 2026-12-15
 
 Fewer dropouts, a safer mic, and many fixes. The protocol is still v6, so either
 app works with a 0.4 one, but some fixes need both sides updated.
@@ -48,6 +48,7 @@ app works with a 0.4 one, but some fixes need both sides updated.
 - Updated Pillow (39 known vulnerabilities in the old version) and setuptools, plus
   Opus 1.6.1 and the Android build tools. All PC packages are checked by hash.
 - Releases now include checksums and a build attestation.
+- LANTooth is now under the MIT licence.
 - Both apps include the licences of the open-source software they use.
 
 ## [0.4.2] — 2026-11-04 (test release)
