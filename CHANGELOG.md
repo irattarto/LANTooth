@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.5.0] — 2026-12-15 (test release)
+## [0.5.0] — 2026-12-15
 
 Fewer dropouts, a safer mic, and many fixes. The protocol is still v6, so either
 app works with a 0.4 one, but some fixes need both sides updated.
