@@ -34,6 +34,7 @@ class ControlActivity : AppCompatActivity() {
 
     private val serviceListener = object : StreamService.Listener {
         override fun onConnectionChanged(connected: Boolean, pcIp: String) = runOnUiThread { updateConnection() }
+        override fun onHungUp() = runOnUiThread { finish() }   // back to the main screen
         override fun onMicChanged() = runOnUiThread { updateMicButton(); updateLockButton() }
     }
 
@@ -128,6 +129,10 @@ class ControlActivity : AppCompatActivity() {
         // so it's out of the way, but a confirmation is a second layer of
         // protection against ending the session by mistake.
         binding.btnDisconnect.setOnClickListener {
+            if (streamService?.isConnected != true) {   // the button says "Close"
+                finish()
+                return@setOnClickListener
+            }
             com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
                 .setTitle("Disconnect from PC?")
                 .setNegativeButton("Cancel", null)
@@ -148,7 +153,8 @@ class ControlActivity : AppCompatActivity() {
         val svc = streamService
         val connected = svc?.isConnected == true
         binding.tvHost.text = if (connected) svc?.currentPcIp else "Disconnected — waiting for PC…"
-        for (b in listOf(binding.btnMic, binding.btnMicLock, binding.btnPlayPause, binding.btnDisconnect)) b.isEnabled = connected
+        for (b in listOf(binding.btnMic, binding.btnMicLock, binding.btnPlayPause)) b.isEnabled = connected
+        binding.btnDisconnect.text = if (connected) "Disconnect" else "Close"   // always a way off this screen
         updateMicButton()
         updateLockButton()
     }

@@ -88,6 +88,8 @@ class StreamService : Service() {
     /** Callbacks may come from any thread. */
     interface Listener {
         fun onConnectionChanged(connected: Boolean, pcIp: String) {}
+        /** The session was ended on purpose, by the PC or here (a lost link may come back by itself). */
+        fun onHungUp() {}
         fun onPendingRequestChanged(request: PendingConnectRequest?) {}
         fun onMicChanged() {}
     }
@@ -270,6 +272,7 @@ class StreamService : Service() {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (!scope.isActive) return   // service stopped, which closes the socket
                 // Whatever went wrong (Wi-Fi gone, port in use, no codec), this loop is the
                 // only thing that answers PCs: never let it end while the service runs.
                 Log.w(TAG, "Server loop error: ${e.message}", e)
@@ -365,6 +368,7 @@ class StreamService : Service() {
             mediaCtrl.updatePlayState(false)
             muteAfterSession(session.pcIdHex)
             listeners.forEach { it.onConnectionChanged(false, "") }
+            if (endedByHangUp) listeners.forEach { it.onHungUp() }
         }
     }
 

@@ -1,6 +1,12 @@
 # Changelog
 
-## [0.5.1] — 2026-12-15 (test release)
+## [0.5.2] — unreleased
+
+- Fixed (phone): after disconnecting on the PC, the control screen stayed open with
+  every button greyed out, so the app seemed to hang. It now returns to the main
+  screen. After a lost connection it stays open to reconnect, with a **Close** button.
+
+## [0.5.1] — 2026-12-15
 
 - PC: with *System default output*, the sound follows when you switch Windows to
   another output device, for example a headset. No reconnect needed.
