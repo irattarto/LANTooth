@@ -104,11 +104,16 @@ def _sine(freq, sr, n, channels=1):
     return x if channels == 1 else np.stack([x, x], axis=1)
 
 
+def _encoded_tone(seconds: int) -> tuple[bytes, list[bytes]]:
+    enc = codec.Encoder(1)
+    pcm = (_sine(1000, 48000, 48000 * seconds) * 32767).astype(np.int16).tobytes()
+    return pcm, [enc.encode(pcm[i:i + codec.frame_bytes(1)]) for i in range(0, len(pcm), codec.frame_bytes(1))]
+
+
 def test_codec() -> list[bytes]:
     print(f"codec (libopus {codec.libopus_version()})")
-    enc, dec = codec.Encoder(1), codec.Decoder(1)
-    pcm = (_sine(1000, 48000, 48000) * 32767).astype(np.int16).tobytes()
-    frames = [enc.encode(pcm[i:i + codec.frame_bytes(1)]) for i in range(0, len(pcm), codec.frame_bytes(1))]
+    dec = codec.Decoder(1)
+    pcm, frames = _encoded_tone(1)
     out = b"".join(dec.decode(f) for f in frames)
     check(len(out) == len(pcm), "decode returns full frames")
     check(len(dec.conceal()) == codec.frame_bytes(1), "PLC returns a full frame")
@@ -226,9 +231,11 @@ def test_jitter_buffer(frames) -> None:
 
     # Sender clock 0.3% fast (far worse than real crystals) over 30s of a
     # continuous tone: latency has to be trimmed (never quiet, so the forced
-    # path), and every trim is crossfaded.
+    # path), and every trim is crossfaded. Encoded in one go: repeating encoded
+    # frames, as above, puts a step of its own at every seam.
+    _, tone = _encoded_tone(60)
     out: list[bytes] = []
-    jb = _simulate(frames * 3, drift=0.003, out=out)
+    jb = _simulate(tone[:3000], drift=0.003, out=out)
     pcm = np.frombuffer(b"".join(out), dtype=np.int16).astype(np.int32)
     playing = pcm[np.nonzero(pcm)[0][0]:]
     jump = int(np.abs(np.diff(playing)).max())
@@ -238,7 +245,7 @@ def test_jitter_buffer(frames) -> None:
 
     # The opposite: a sender 0.1% slow used to empty the buffer and drop out every ~10s.
     out = []
-    jb = _simulate(frames * 6, drift=-0.001, out=out)
+    jb = _simulate(tone, drift=-0.001, out=out)
     pcm = np.frombuffer(b"".join(out), dtype=np.int16).astype(np.int32)
     playing = pcm[np.nonzero(pcm)[0][0]:]
     jump = int(np.abs(np.diff(playing)).max())
