@@ -94,6 +94,10 @@ the zip and the signed APK, then publishes the GitHub release with checksums and
 build attestation. To check that a download really came from this repository:
 `gh attestation verify <file> --repo <owner>/<repo>`.
 
+## Licence
+
+LANTooth is released under the [MIT licence](LICENSE).
+
 ## Third-party software
 
 The phone app lists its open-source licences under **Licences**. The PC app has

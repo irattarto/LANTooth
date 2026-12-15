@@ -88,7 +88,7 @@ WINRT = ["winrt.windows.media.control", "winrt.windows.foundation",
 common = dict(
     pathex=[HERE],
     binaries=[(os.path.join(HERE, opus_dll), ".")],
-    datas=[(icon_png, "."), (VERSION_FILE, ".")] + _license_files(),
+    datas=[(icon_png, "."), (VERSION_FILE, "."), (os.path.join(HERE, os.pardir, "LICENSE"), ".")] + _license_files(),
     excludes=["pywin32", "win32crypt", "pythoncom", "pywintypes", "unittest", "pydoc", "test"],
 )
 
