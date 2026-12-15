@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.5.1] — unreleased
+## [0.5.1] — 2026-12-15 (test release)
 
 - PC: with *System default output*, the sound follows when you switch Windows to
   another output device, for example a headset. No reconnect needed.
